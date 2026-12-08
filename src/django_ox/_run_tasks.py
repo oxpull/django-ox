@@ -61,9 +61,11 @@ _Hook = tuple[set[str], Callable[[], object], bool]
 
 
 def _hooks(conn: BaseDatabaseWrapper) -> list[_Hook]:
-    # django-stubs types the entries as pairs; Django has stored the robust
-    # flag as a third item since 4.2.
-    return cast("list[_Hook]", conn.run_on_commit)
+    # Django has stored the robust flag as a third item since 4.2.
+    # django-stubs before 6.1.3 types the entries as pairs, and 6.1.3 as
+    # triples, so the cast goes through object to suit both.
+    hooks: object = conn.run_on_commit
+    return cast("list[_Hook]", hooks)
 
 
 def _broken(conn: BaseDatabaseWrapper) -> bool:

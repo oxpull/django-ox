@@ -1504,10 +1504,15 @@ def _connection_by_deadline() -> type[Any]:
     psycopg's Connection, opening by the calling thread's _connect_deadline,
     and waiting for each reply by its _reply_deadline when that is set.
 
-    psycopg's connect() waits on the generator _connect_gen returns, one per
-    attempt, on every version this package supports. This one does the
+    psycopg's connect() makes one attempt per host and address, and the
+    hook for an attempt moved in psycopg 3.3.10. Up to 3.3.9 connect()
+    waits on the generator _connect_gen returns; this class does the
     waiting itself, through _connect_by, and hands psycopg's own wait a
-    generator that has already finished. Every statement waits through the
+    generator that has already finished. From 3.3.10 connect() calls
+    _connect_attempt with a timeout for the attempt; this class leaves the
+    waiting to psycopg, with that timeout cut to what is left of the
+    deadline, and refuses an attempt once the deadline has passed. Each
+    version calls only its own hook. Every statement waits through the
     connection's wait(), which _reply_by takes over while a reply deadline
     is set.
     """
@@ -1516,11 +1521,30 @@ def _connection_by_deadline() -> type[Any]:
     class ConnectionByDeadline(psycopg.Connection[Any]):
         @classmethod
         def _connect_gen(cls, conninfo: str = "", **kwargs: Any) -> Any:
+            # psycopg 3.1 to 3.3.9. Reached through Any, because psycopg
+            # 3.3.10 no longer defines it and a type checker reading that
+            # release would refuse the call.
+            base: Any = super()
             conn = _connect_by(
-                _connect_deadline.at, super()._connect_gen(conninfo, **kwargs)
+                _connect_deadline.at, base._connect_gen(conninfo, **kwargs)
             )
             yield from ()
             return conn
+
+        @classmethod
+        def _connect_attempt(cls, conninfo: str, *, timeout: float) -> Any:
+            # psycopg 3.3.10 and later. psycopg's own wait runs the attempt
+            # and ends it at `timeout`, its bound from connect_timeout. Cut
+            # to what is left of the deadline, the attempt ends by whichever
+            # comes first.
+            from psycopg.errors import ConnectionTimeout
+
+            remaining = _connect_deadline.at - time.monotonic()
+            if remaining <= 0:
+                raise ConnectionTimeout("connection timeout expired")
+            base: Any = super()
+            bound = min(timeout, remaining) if timeout and timeout > 0 else remaining
+            return base._connect_attempt(conninfo, timeout=bound)
 
         def wait(self, gen: Any, *args: Any, **kwargs: Any) -> Any:
             deadline = getattr(_reply_deadline, "at", None)
@@ -1552,8 +1576,9 @@ class _Driver:
         owner = self._owner
         deadline = min(owner.deadline, time.monotonic() + owner.budget)
         if time.monotonic() >= deadline:
-            # Refused here, because _connect_by is reached only after psycopg
-            # has resolved the host names, and resolving one can block.
+            # Refused here, because the class's connect hooks are reached only
+            # after psycopg has resolved the host names, and resolving one can
+            # block.
             raise self._psycopg.errors.ConnectionTimeout("connection timeout expired")
         _connect_deadline.at = deadline
         return _connection_by_deadline().connect(*args, **kwargs)

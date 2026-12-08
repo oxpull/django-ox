@@ -1438,27 +1438,12 @@ def resolver(monkeypatch):
     made.release.set()
 
 
-class Reaching:
-    """
-    psycopg's connection generator as _connect_by drives it, noting in
-    `reached` the first step it takes: libpq has opened its socket by then
-    and begun to connect, so the port it connects to will hold it.
-    """
-
-    def __init__(self, gen, reached):
-        self._gen = gen
-        self._reached = reached
-
-    def __next__(self):
-        step = next(self._gen)
-        self._reached.append(step)
-        return step
-
-    def send(self, value):
-        return self._gen.send(value)
-
-    def close(self):
-        self._gen.close()
+def peer(sock):
+    """The address at the other end of `sock`, or None once it has gone."""
+    try:
+        return sock.getpeername()
+    except OSError:
+        return None
 
 
 @pytest.fixture
@@ -1536,32 +1521,55 @@ class TestOpeningItsOwnConnectionByADeadline:
         assert elapsed < 1.0, elapsed
 
     @needs_psycopg
+    def test_every_attempt_goes_through_a_hook_of_its_own(self, add_alias, monkeypatch):
+        """
+        No timing. Two hosts that refuse are two attempts, and each must go
+        through a hook the class defines, whichever one its psycopg calls.
+        A psycopg that moves the hook again makes the count zero.
+        """
+        port = str(refused_port())
+        deadline_alias(add_alias, HOST="127.0.0.1,127.0.0.1", PORT=f"{port},{port}")
+        cls = worker_module._connection_by_deadline()
+        calls = []
+        for name in ("_connect_gen", "_connect_attempt"):
+            if name not in vars(cls):
+                continue
+            hook = getattr(cls, name)
+
+            def counting(_cls, *args, _name=name, _hook=hook, **kwargs):
+                calls.append(_name)
+                return _hook(*args, **kwargs)
+
+            monkeypatch.setattr(cls, name, classmethod(counting))
+        with _outside_the_pool(ALIAS, 5.0) as own, pytest.raises(OperationalError):
+            own.open(time.monotonic() + 5.0)
+        assert len(calls) == 2, calls
+
+    @needs_psycopg
     def test_what_it_gave_up_on_is_closed_and_no_thread_is_left(
-        self, add_alias, blackhole, monkeypatch
+        self, add_alias, blackhole
     ):
         deadline_alias(add_alias, HOST="127.0.0.1", PORT=str(blackhole.port))
-        # An attempt that has spent its tenth of a second before it opens a
-        # socket gives up without one, and the port never sees it. So the
-        # attempts that reach the port are counted where they do, at the
-        # first step of psycopg's connection, not taken from how many were
-        # made.
-        reached = []
-        connect_by = worker_module._connect_by
-
-        def counting(deadline, gen):
-            return connect_by(deadline, Reaching(gen, reached))
-
-        monkeypatch.setattr(worker_module, "_connect_by", counting)
         threads = threading.active_count()
         with _outside_the_pool(ALIAS, 0.1) as own:
             for _ in range(10):
                 with pytest.raises(OperationalError):
                     own.open(time.monotonic() + 0.1)
-        assert reached, "no attempt got as far as the port"
-        # The port accepts on a thread of its own, which can still be taking
-        # the last connections in when the last attempt has given up.
-        assert wait_for(lambda: len(blackhole.held) == len(reached))
-        assert wait_for(lambda: blackhole.closed_by_the_client() == len(reached))
+        # Counted at the port, the same on every psycopg: which hook makes
+        # an attempt depends on the version. An attempt that has spent its
+        # tenth of a second before it opens a socket gives up without one,
+        # and the port never sees it. The port accepts in order, on a thread
+        # of its own that can still be taking the last attempts in, so a
+        # connection the test makes after them is held only once every
+        # attempt before it is.
+        last = socket.create_connection(("127.0.0.1", blackhole.port))
+        try:
+            mark = last.getsockname()
+            assert wait_for(lambda: blackhole.held and peer(blackhole.held[-1]) == mark)
+        finally:
+            last.close()
+        assert len(blackhole.held) > 1, "no attempt got as far as the port"
+        assert wait_for(lambda: blackhole.closed_by_the_client() == len(blackhole.held))
         assert threading.active_count() == threads
 
     @needs_psycopg

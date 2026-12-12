@@ -31,6 +31,7 @@ from django.db import (
 from django.db.backends.signals import connection_created
 from django.db.models import Q
 from django.db.models.expressions import RawSQL
+from django.db.transaction import TransactionManagementError
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -1200,17 +1201,13 @@ class ClaimFails(Worker):
         return missing if base is None else base & missing
 
 
-def _looks(queries):
-    return [q for q in queries if "ox_lease_abandoned" in q["sql"]]
-
-
-def test_a_claim_in_a_callers_manual_transaction_starts_no_look():
+def test_a_callers_manual_transaction_is_refused_before_any_claim_or_look():
     """
     The caller took the connection out of autocommit, with no atomic block,
-    and a look is pending from an earlier claim of this worker's. The claim
-    of this call raises. It was the caller's claim, so no look is made: the
-    caller's transaction and its uncommitted write are still there to
-    commit, and the pending look waits for a connection the worker owns.
+    and a look is pending from an earlier claim of this worker's. run_once()
+    refuses the call before it claims: no statement is sent, the caller's
+    transaction and its uncommitted write are still there to commit, and the
+    pending look waits for a connection the worker owns.
     """
     worker = ClaimFails(lock_timeout=LOCK_TIMEOUT)
     orphan = _orphan(worker)
@@ -1222,10 +1219,11 @@ def test_a_claim_in_a_callers_manual_transaction_starts_no_look():
         worker.failing = True
         with (
             CaptureQueriesContext(connection) as queries,
-            pytest.raises(DatabaseError, match="no_such_column"),
+            pytest.raises(TransactionManagementError, match="out of autocommit"),
         ):
             worker.run_once()
         worker.failing = False
+        assert queries.captured_queries == []
         assert connection.connection is driver
         assert not connection.get_autocommit()
         assert OxTask.objects.filter(id=own.id).exists()
@@ -1234,7 +1232,7 @@ def test_a_claim_in_a_callers_manual_transaction_starts_no_look():
         transaction.set_autocommit(True)
 
     assert OxTask.objects.filter(id=own.id).exists()
-    assert _looks(queries) == []
+    assert _row(own).status == OxTask.Status.READY
     assert worker._claim_unconfirmed_at == pending
     assert _row(orphan).status == OxTask.Status.RUNNING
     worker._recover_claims()

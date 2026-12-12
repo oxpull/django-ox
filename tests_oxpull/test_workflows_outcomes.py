@@ -443,32 +443,22 @@ def test_a_node_outcome_stops_trying_once_the_lease_is_nearly_spent(caplog):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("caller", ["atomic", "autocommit-off"])
-def test_a_node_outcome_inside_a_callers_transaction_propagates_a_lock_conflict(
-    caller,
-):
+def test_a_node_outcome_inside_a_callers_transaction_propagates_a_lock_conflict():
     """
     Whether the call owns its transaction is read from the connection: an open
-    atomic block is the caller's, and so is a transaction the caller started
-    by turning autocommit off.
+    atomic block is the caller's. A connection the caller took out of
+    autocommit is refused before the attempt starts, in
+    test_workflows_manual_transaction.py.
     """
-    _, parent, _child = chain(f"caller-{caller}")
+    _, parent, _child = chain("caller-atomic")
     worker = flow_worker()
     claimed = worker.claim_one()
     with (
         statements(node_lock_read, error=lock_conflict) as (_, seen),
         pytest.raises(OperationalError),
+        transaction.atomic(),
     ):
-        if caller == "atomic":
-            with transaction.atomic():
-                worker.execute(claimed)
-        else:
-            connection.set_autocommit(False)
-            try:
-                worker.execute(claimed)
-            finally:
-                connection.rollback()
-                connection.set_autocommit(True)
+        worker.execute(claimed)
     assert len(seen) == 1
     assert status_of(parent) == RUNNING
 
@@ -502,34 +492,22 @@ def recording_release_many(monkeypatch, seen):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("caller", ["atomic", "autocommit-off"])
-def test_inside_a_callers_transaction_the_release_waits_for_its_commit(
-    caller, monkeypatch
-):
+def test_inside_a_callers_transaction_the_release_waits_for_its_commit(monkeypatch):
     """
-    A worker's pass inside a caller's transaction writes the outcome, the record
-    and the marks there, and releases nothing yet. The release runs once the
-    caller commits, and from another connection it then sees the child's edge
-    marked.
+    A worker's pass inside a caller's atomic block writes the outcome, the
+    record and the marks there, and releases nothing yet. The release runs
+    once the caller commits, and from another connection it then sees the
+    child's edge marked.
     """
-    _, parent, child = chain(f"release-waits-for-the-commit-{caller}")
+    _, parent, child = chain("release-waits-for-the-commit-atomic")
     worker = flow_worker()
     claimed = worker.claim_one()
     seen = []
     recording_release_many(monkeypatch, seen)
 
-    if caller == "atomic":
-        with transaction.atomic():
-            worker.execute(claimed)
-            inside = (status_of(parent), status_of(child), edge_marks(child), seen[:])
-    else:
-        connection.set_autocommit(False)
-        try:
-            worker.execute(claimed)
-            inside = (status_of(parent), status_of(child), edge_marks(child), seen[:])
-            connection.commit()
-        finally:
-            connection.set_autocommit(True)
+    with transaction.atomic():
+        worker.execute(claimed)
+        inside = (status_of(parent), status_of(child), edge_marks(child), seen[:])
 
     assert inside == (SUCCESSFUL, WAITING, [True], [])
     assert seen == [([WAITING], [True])]

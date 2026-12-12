@@ -19,7 +19,10 @@ django-ox is one distribution. It contains `django_ox` and the optional
   tasks), `stats.py` (queue metrics), and `metrics.py`, `views.py` and
   `urls.py` (the Prometheus endpoint). `actions.py` implements retry and
   discard; `bulk.py` implements `enqueue_many`. `admin.py` is imported only
-  when `django.contrib.admin` is installed.
+  when `django.contrib.admin` is installed. `metadata.py` holds task
+  metadata's value rules, `OxTaskResult` and `OxTaskContext`.
+  `_migrate_guard.py` refuses the way back past `0008_waiting` before
+  `migrate` unapplies anything.
 - `src/oxpull/`: the optional app. `backend.py` implements `OxpullBackend`
   and unique enqueue; `worker.py` implements `OxpullWorker`, rate-limit
   admission and the workflow claim gate. Feature modules include
@@ -31,12 +34,15 @@ django-ox is one distribution. It contains `django_ox` and the optional
 - `src/oxpull/routing.py` enforces the shared database requirement. `OxpullBackend.check()` implements 14 of the app's check ids; `src/oxpull/checks.py` implements the database checks `oxpull.E009` and `oxpull.W007`.
 - `tests/`: the base app's pytest suite and the default pytest target.
   `tests/settings.py` uses SQLite; `settings_postgres.py` and
-  `settings_mysql.py` select other databases.
+  `settings_mysql.py` select other databases. `fixtures/PROVENANCE.md`
+  documents the immutable django-ox 1.10.0 source archive loaded by
+  `_historical.py`.
 - `tests_oxpull/`: the optional app's suite, requiring Django 6.0 or later.
   Use its own settings through `--ds`. Settings cover SQLite, PostgreSQL,
   pooled PostgreSQL and MySQL. Hazard tests carry the `hazard` marker.
-  `fixtures/PROVENANCE.md` documents the immutable historical source
-  archive loaded by `_historical.py`.
+  `fixtures/PROVENANCE.md` documents its two immutable source archives:
+  `oxpull` 1.2.0, loaded by `_historical.py`, and django-ox 1.10.0 with
+  the optional app, loaded by `_released.py`.
 - `tests_wheel/`: opt-in installed-wheel transition tests, selected with
   `-m wheel`.
 - `docs/`: the MkDocs site. `docs/llms-full.txt` is generated; do not edit
@@ -140,6 +146,22 @@ DJANGO_SETTINGS_MODULE=tests.settings_mysql .venv/bin/python -m pytest -q
   `OxpullBackend.__init__` raises `ImproperlyConfigured` at startup if
   routing splits them. `oxpull.E004` reports a backend constructed before
   a router change; it is not the initial startup guard.
+- Task metadata has one writer after enqueue: the attempt that holds the
+  lease. Each write is one UPDATE of that column under the outcome write's
+  fence. A task that doesn't take context, or leaves its metadata
+  unchanged, must send the statements 1.10.0 sent. The only exceptions are
+  the claim reads in `EXPECTED_DIFFERENCES` in `tests/metadata_statements.py`.
+  `tests/test_metadata_worker.py` compares them with the vendored 1.10.0.
+  Read the docstrings of `src/django_ox/metadata.py` and of
+  `_AttemptMetadata` in `worker.py`.
+- An inline attempt never starts while the connection to the worker's
+  database is in either unguarded state. One is out of autocommit with no
+  atomic block open. The other is inside an atomic block opened while
+  autocommit was off. `run_once()`, `run_tasks()` before every claim, and
+  an `execute()` the application calls check that database only. Other
+  databases are left as in 1.10.0. The attempts a worker's own pool runs
+  are never checked: a pool thread holds no caller's transaction. Do not
+  add code for those modes.
 - Behaviour changes need a test that fails without the change.
 - User-visible changes get a line in `CHANGELOG.md` under an Unreleased
   heading. `pyproject.toml`, `django_ox.__version__` and the newest

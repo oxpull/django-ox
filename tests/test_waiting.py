@@ -1416,6 +1416,15 @@ def applied_migrations(alias=DB):
     return {name for app, name in recorder.applied_migrations() if app == "django_ox"}
 
 
+def task_columns(alias=DB):
+    conn = connections[alias]
+    with conn.cursor() as cursor:
+        described = conn.introspection.get_table_description(
+            cursor, OxTask._meta.db_table
+        )
+    return {column.name for column in described}
+
+
 ROLLBACK_STEPS = "Rolling back to 1.2 after workflows have run"
 
 
@@ -1432,10 +1441,18 @@ def test_reversing_0008_refuses_while_waiting_rows_exist():
         assert "https://oxpull.com/django-ox/changelog/" in message
         changelog = (REPO / "CHANGELOG.md").read_text()
         assert f"**{ROLLBACK_STEPS}.**" in changelog
-        assert current(row).status == WAITING
+        # The refusal comes before the plan starts, so the migrations after
+        # 0008 are still applied and their columns still there. The row is
+        # read by its status alone all the same, and deleted by its key: a
+        # way back that got further would leave a table the current model no
+        # longer matches.
+        assert "0009_metadata" in applied_migrations()
+        assert "metadata" in task_columns()
+        stored = OxTask.objects.filter(pk=row.pk).values_list("status", flat=True)
+        assert stored.get() == WAITING
         assert "0008_waiting" in applied_migrations()
 
-        OxTask.objects.filter(pk=row.pk).delete()
+        OxTask.objects.filter(pk=row.pk).only("pk").delete()
         call_command("migrate", "django_ox", "0007_oxschedule", verbosity=0)
         assert "0008_waiting" not in applied_migrations()
     finally:
@@ -1455,8 +1472,10 @@ def test_reversing_0008_counts_the_rows_on_the_database_it_migrates():
         with pytest.raises(IrreversibleError, match="1 task"):
             call_command(*back, database=ALT, verbosity=0)
         assert "0008_waiting" in applied_migrations(ALT)
+        assert "0009_metadata" in applied_migrations(ALT)
+        assert "metadata" in task_columns(ALT)
 
-        OxTask.objects.using(ALT).filter(pk=row.pk).delete()
+        OxTask.objects.using(ALT).filter(pk=row.pk).only("pk").delete()
         a_row(WAITING)
         call_command(*back, database=ALT, verbosity=0)
         assert "0008_waiting" not in applied_migrations(ALT)

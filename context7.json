@@ -36,7 +36,7 @@
     "Run python manage.py ox_worker separately from the web server; tasks need a running worker. --queues a,b restricts its queues. The worker polls; --interval defaults to 1.0 seconds. There is no LISTEN/NOTIFY.",
     "enqueue() is one INSERT on the OxTask write alias. For a joint commit, open transaction.atomic() there and write the caller's rows there too; bare atomic() uses default. Do not wrap enqueue in transaction.on_commit().",
     "Execution is at-least-once: write idempotent tasks using database state, not memory flags. Task functions run outside a transaction; open transaction.atomic() inside a task for atomic writes or select_for_update().",
-    "django_ox.bulk.enqueue_many(task, [(args, kwargs), ...]) returns results in input order: one INSERT per 1,000 rows, one transaction. Set queue, priority and run_after once with task.using(...), not per call.",
+    "django_ox.bulk.enqueue_many(task, [(args, kwargs), ...]) returns results in input order: at most 1,000 rows per INSERT, one transaction. Set queue, priority and run_after once with task.using(...), not per call.",
     "QUEUES sits beside OPTIONS in TASKS, not inside OPTIONS. It defaults to [\"default\"]; [] permits any queue name. Inside OPTIONS it is silently ignored. Schedule settings also live under OPTIONS.",
     "OPTIONS defaults: MAX_ATTEMPTS=3, LOCK_TIMEOUT=300, BACKOFF_INITIAL=5, BACKOFF_MAX=600, TASK_TIMEOUT=None, TASK_TIMEOUTS={}, TASK_TIMEOUT_GRACE=30, SCHEDULES={}. Durations are seconds. Use a non-bool integer 1..32767 for MAX_ATTEMPTS.",
     "PostgreSQL claims use one UPDATE with a SKIP LOCKED subquery and RETURNING; MySQL 8+ uses SELECT FOR UPDATE SKIP LOCKED. SQLite and databases without SKIP LOCKED use an atomic compare-and-set UPDATE.",

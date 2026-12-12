@@ -90,6 +90,12 @@
   Django 6.0 supports bare tasks but rejects policy keyword arguments at
   import. Other backends must accept these fields before declaring tasks
   can be moved to them.
+- Provisional task metadata, a dict of JSON values on the task's row, needs
+  migration `0009_metadata`. Set it with `task.using(metadata={...})`. In a
+  `takes_context=True` task, change `context.metadata`: the worker stores it
+  when the attempt ends, and `context.save_metadata()` stores it sooner. On
+  an event loop, await `context.asave_metadata()`. Read it with
+  `result.metadata`, and `result.refresh()` reads it again.
 - The worker imports a task by its dotted path, so the module must be
   importable in the worker process and the worker runs the same code as the
   producer; nothing is registered and there is no autodiscovery. `async def`
@@ -105,7 +111,7 @@
   Do not wrap enqueue in `transaction.on_commit()`; it is not needed. Rows
   written on another connection are a second transaction.
 - `django_ox.bulk.enqueue_many(task, [(args, kwargs), ...])` enqueues one task
-  many times in one INSERT per 1,000 rows, inside one transaction, and returns
+  many times, at most 1,000 rows per INSERT, inside one transaction, and returns
   the `TaskResult` list in input order. Queue, priority and `run_after` are set
   once on the task with `.using(...)`. Nothing is written if the task or an
   argument is rejected.

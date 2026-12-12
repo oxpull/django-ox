@@ -125,6 +125,17 @@ class Child:
     """
 
     def __init__(self, how, target, *args):
+        if (
+            how == "libc"
+            and _pool_options("default") is not None
+            and connection.vendor == "postgresql"
+        ):
+            # On its first statement the child opens Django's pool, which
+            # starts threads: what FORKS says a libc child must not do. Its
+            # Thread.start() waits forever on the threading module's lock if
+            # another thread of the parent was starting or ending one at the
+            # fork. The unhooked cells cover the pid check here.
+            pytest.skip("a child forked by libc would start the pool's threads")
         _ready_to_fork()
         if how == "libc":
             fork = ctypes.PyDLL(None).fork

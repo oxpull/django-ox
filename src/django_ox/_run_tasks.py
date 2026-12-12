@@ -39,10 +39,15 @@ from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.transaction import Atomic, TransactionManagementError
 
 from .backend import OxBackend
-from .compat import Task, TaskContext, TaskResult, task_backends
+from .compat import Task, TaskResult, task_backends
 from .models import OxTask
 from .results import task_result_from_db
-from .worker import Worker, _executing, worker_class
+from .worker import (
+    Worker,
+    _executing,
+    _refuse_a_manual_transaction,
+    worker_class,
+)
 
 logger = logging.getLogger("django_ox")
 
@@ -229,23 +234,28 @@ class _Attempt:
         """
         live = self._live()
         marked: BaseDatabaseWrapper | None = None
+        # A callback can save the task's metadata, and a rollback of its
+        # savepoint on the worker's database takes that save with it.
+        saves = any(conn.alias == self.worker._db_alias for conn in live)
+        mark = self.worker._metadata_mark(self.db_task) if saves else None
         try:
             with ExitStack() as stack:
                 for conn in live:
                     stack.enter_context(_savepoint(conn))
                 func()
-                marked = next(
-                    (
-                        conn
-                        for conn in live
-                        if conn.needs_rollback and not conn.closed_in_transaction
-                    ),
-                    None,
-                )
+                undone = [
+                    conn
+                    for conn in live
+                    if conn.needs_rollback and not conn.closed_in_transaction
+                ]
+                marked = undone[0] if undone else None
         except Exception as exc:
+            self.worker._metadata_rolled_back(self.db_task, mark)
             return exc
         if marked is None:
             return None
+        if any(conn.alias == self.worker._db_alias for conn in undone):
+            self.worker._metadata_rolled_back(self.db_task, mark)
         return TransactionManagementError(
             f"A commit callback of task {self.db_task.task_path}, "
             f"{_name(func)}, left the transaction on database {marked.alias!r} "
@@ -297,6 +307,12 @@ class _Body:
     leaves the transaction marked for rollback, as Django leaves it, and
     the outcome write raises.
 
+    A save of the task's metadata is one of the body's writes, and goes with
+    a savepoint that is rolled back. The worker is told,
+    Worker._metadata_rolled_back, so the save it makes at the end of the
+    attempt stores what the task left, and the result carries what the row
+    holds.
+
     KeyboardInterrupt and SystemExit reach the caller of run_tasks(), as
     they do from run_once(), and nothing is recorded. Raised by the body,
     they roll the savepoints back and no callback runs. Raised by one of
@@ -308,6 +324,10 @@ class _Body:
     def __init__(self, attempt: _Attempt) -> None:
         self.attempt = attempt
         self.blocks: list[tuple[BaseDatabaseWrapper, Atomic]] = []
+        #: The databases whose savepoint _release() rolled back.
+        self.undone: set[str] = set()
+        #: The task's metadata as the row held it when the savepoints opened.
+        self.mark: tuple[Any, str | None] | None = None
 
     def __enter__(self) -> None:
         try:
@@ -315,6 +335,7 @@ class _Body:
                 block = _savepoint(conn)
                 block.__enter__()
                 self.blocks.append((conn, block))
+            self.mark = self.attempt.worker._metadata_mark(self.attempt.db_task)
         except BaseException as exc:
             # The worker records whatever this raises as the attempt's
             # failure, being inside its attempt; run_tasks() raises it to
@@ -335,6 +356,12 @@ class _Body:
                 block.__exit__(exc_type, exc, tb)
             return False
         release_error, lost = self._release()
+        worker = self.attempt.worker
+        if worker._db_alias in self.undone:
+            # The task's metadata saves went with the savepoint. The worker
+            # stores what the task left when it records the outcome, which
+            # is outside this savepoint, as it records the failure there.
+            worker._metadata_rolled_back(self.attempt.db_task, self.mark)
         failure = exc if exc is not None else release_error
         if not lost and not any(_broken(conn) for conn in self.attempt.connections):
             # A RuntimeError from here, saying the caller's callbacks were
@@ -374,11 +401,14 @@ class _Body:
             try:
                 block.__exit__(None, None, None)
             except Error as error:
+                self.undone.add(conn.alias)
                 if first is None:
                     first = error
                 if not isinstance(error, DatabaseError):
                     lost = True
                 continue
+            if marked:
+                self.undone.add(conn.alias)
             if marked and first is None:
                 first = TransactionManagementError(
                     f"Task {self.attempt.db_task.task_path} left the transaction "
@@ -429,7 +459,7 @@ class _DrainWorker(Worker):
         self._report_inert_timeout(db_task, timeout)
         if task.takes_context:
             return task.call(
-                TaskContext(task_result=task_result),
+                self._task_context(db_task, task_result),
                 *db_task.args,
                 **db_task.kwargs,
             )
@@ -587,6 +617,11 @@ def drain(
     try:
         while len(results) < limit:
             _refuse_broken_transactions()
+            # Before every claim, not the first alone: a task can leave the
+            # worker's connection out of autocommit, and the next claim
+            # would then be an uncommitted write no atomic block opened in
+            # autocommit guards.
+            _refuse_a_manual_transaction(worker._db_alias, "run_tasks()", claiming=True)
             db_task = worker.claim_one()
             if db_task is None:
                 return results

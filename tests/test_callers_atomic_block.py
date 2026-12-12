@@ -782,11 +782,20 @@ def test_django_refuses_a_task_that_would_end_the_callers_transaction(
     an atomic block Django refuses a commit, a rollback and a change of
     autocommit. The attempt fails with that refusal, recorded in the
     caller's transaction like any failure, and no other connection sees a
-    claim at any point.
+    claim at any point. On PostgreSQL and MySQL a claim another worker makes
+    from its own connection after the refusal is granted nothing: the
+    caller's transaction still holds the row, at the epoch this attempt was
+    granted, so nothing of this attempt can land on another claim of it.
     """
     result = tasks.with_hook.enqueue("ends it")
     witness.inside = {_row(result).pk}
     seen = {}
+    rival = Worker(lock_timeout=LOCK_TIMEOUT)
+
+    def rival_claims():
+        claimed = []
+        from_another_connection(lambda other: claimed.append(rival.claim_one()))
+        return claimed[0]
 
     def during():
         try:
@@ -796,13 +805,20 @@ def test_django_refuses_a_task_that_would_end_the_callers_transaction(
                 getattr(transaction, how)()
         finally:
             seen["while it runs"] = _as_others_see(result)
+            if connection.vendor != "sqlite":
+                # SQLite's one write lock is the caller's, so there no other
+                # connection can claim while the caller's transaction is open.
+                seen["a rival's claim"] = rival_claims()
 
     tasks.STATE["hooks"] = {"ends it": during}
     with transaction.atomic():
         assert worker.run_once() is True
         seen["after the call"] = _as_others_see(result)
 
-    assert seen == {"while it runs": UNCLAIMED, "after the call": UNCLAIMED}
+    expected = {"while it runs": UNCLAIMED, "after the call": UNCLAIMED}
+    if connection.vendor != "sqlite":
+        expected["a rival's claim"] = None
+    assert seen == expected
     row = _row(result)
     assert (row.status, row.attempts, row.lease_epoch) == (OxTask.Status.READY, 1, 1)
     assert row.errors[-1]["exception_class_path"] == (

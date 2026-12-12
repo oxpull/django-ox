@@ -18,9 +18,16 @@ from .compat import (
     normalize_json,
     task_enqueued,
 )
+from .metadata import (
+    DEFAULT_MAX_BYTES,
+    MAX_BYTES_LIMIT,
+    CleanMetadata,
+    max_bytes_problem,
+)
 from .tasks import (
     MAX_ATTEMPTS_LIMIT,
     PolicyTask,
+    clean_task_metadata,
     task_policy,
     validate_policy,
 )
@@ -30,8 +37,26 @@ if TYPE_CHECKING:
 
     from .models import OxTask
 
-# Rows per INSERT in enqueue_many(); see django_ox.bulk for the reasoning.
+# The most rows one INSERT of enqueue_many() carries; see django_ox.bulk for
+# the reasoning, and _rows_per_insert() for a task that carries metadata.
 INSERT_CHUNK_SIZE = 1000
+
+#: The most bytes of metadata one INSERT of enqueue_many() may send, counted
+#: at _WIRE_BYTES_PER_BYTE for each byte of the compact text. It is the most
+#: one value may take, MAX_BYTES_LIMIT, so a bulk INSERT never sends more
+#: metadata than one enqueue() of the largest value the option admits.
+_METADATA_BYTES_PER_INSERT = MAX_BYTES_LIMIT
+
+#: How many bytes of SQL one byte of the compact text can become, rounded up.
+#: Django writes JSON with ensure_ascii and spaced separators, so a two-byte
+#: character is sent as a six-byte escape, and MySQL's drivers escape the
+#: backslash, and every quote, again: "é" goes out as \\u00e9, seven bytes for
+#: two, and four-byte characters likewise. PostgreSQL and SQLite take the
+#: escaped JSON without the second escaping.
+_WIRE_BYTES_PER_BYTE = 4
+
+#: What every row adds besides its metadata, for the same sum.
+_ROW_BYTES = 1024
 
 #: The largest budget each database stored for MAX_ATTEMPTS before the option
 #: was validated, by connection vendor. 1.4.0 converted the option with int()
@@ -133,6 +158,29 @@ def _max_attempts_option(value: object, vendor: Callable[[], str]) -> _MaxAttemp
     return _MaxAttempts(budget, deprecation=" ".join(sentences))
 
 
+def _rows_per_insert(cleaned: CleanMetadata) -> int:
+    """
+    How many rows one INSERT of enqueue_many() carries, given the metadata
+    every row of the call carries.
+
+    INSERT_CHUNK_SIZE, unless that many copies of the metadata, counted at
+    their worst-case escaping, would send more than
+    _METADATA_BYTES_PER_INSERT. MySQL refuses a statement larger than its
+    max_allowed_packet, 64 MiB by default, and drops the connection; a
+    thousand rows of accented text at the default METADATA_MAX_BYTES would
+    come to some 230 MB. PostgreSQL refuses a statement past 1 GB, and
+    SQLite binds each value as a parameter. A value too large for two rows
+    in the budget goes one row at a time, which is what one enqueue() of it
+    sends.
+    """
+    if cleaned.empty:
+        return INSERT_CHUNK_SIZE
+    text = cleaned.text
+    size = len(text) if text.isascii() else len(text.encode("utf-8"))
+    per_row = _WIRE_BYTES_PER_BYTE * size + _ROW_BYTES
+    return max(1, min(INSERT_CHUNK_SIZE, _METADATA_BYTES_PER_INSERT // per_row))
+
+
 class OxBackend(BaseTaskBackend):
     """
     Database-backed task backend.
@@ -154,12 +202,17 @@ class OxBackend(BaseTaskBackend):
     backoff and timeout to the stock fields. A plain Task is accepted as well,
     which is what arrives when a task declared on another backend is rebound
     here with .using(backend=...), and it inherits all three.
+
+    A PolicyTask also carries metadata, which the INSERT stores with the row;
+    django_ox.metadata describes the feature. There is no backend method to
+    save metadata: only the attempt running a task writes it after enqueue.
     """
 
     supports_defer = True
     supports_async_task = True
     supports_get_result = True
     supports_priority = True
+    supports_metadata = True
     task_class = PolicyTask
 
     def __init__(self, alias: str, params: dict[str, Any]) -> None:
@@ -176,6 +229,10 @@ class OxBackend(BaseTaskBackend):
         # --skip-checks, or one that embeds a Worker or never runs checks at
         # all, still refuses a value that never worked.
         self._max_attempts_option: object = self.options.get("MAX_ATTEMPTS", 3)
+        # Judged on use for the same reasons; django_ox.E012 reports it.
+        self._metadata_max_bytes_option: object = self.options.get(
+            "METADATA_MAX_BYTES", DEFAULT_MAX_BYTES
+        )
 
     def _max_attempts_verdict(self) -> _MaxAttempts:
         return _max_attempts_option(self._max_attempts_option, self._write_vendor)
@@ -200,17 +257,63 @@ class OxBackend(BaseTaskBackend):
             raise ImproperlyConfigured(verdict.error)
         return verdict.budget
 
+    @property
+    def metadata_max_bytes(self) -> int:
+        """
+        The most a task's metadata may take as compact UTF-8 JSON,
+        OPTIONS['METADATA_MAX_BYTES']. One that is not a whole number from 1
+        to 16777216 (django_ox.E012) raises ImproperlyConfigured.
+        """
+        problem = max_bytes_problem(self._metadata_max_bytes_option)
+        if problem is not None:
+            raise ImproperlyConfigured(problem)
+        return cast("int", self._metadata_max_bytes_option)
+
     def validate_task(self, task: Task[..., Any]) -> None:
         """
-        Django's checks, then the policy fields.
+        Django's checks, then the policy fields, then the metadata.
 
         Policy is validated here as well as when a PolicyTask is built, so
         that a task rebuilt by dataclasses.replace() and a task from any
         other route is held to the same values. A task that is not a
-        PolicyTask declares no policy and passes that half unchanged.
+        PolicyTask declares no policy and carries no metadata, and passes
+        those halves unchanged.
+
+        This runs when a task is declared, at import for ``@task``, so it
+        does not refuse a METADATA_MAX_BYTES that is itself invalid: that is
+        django_ox.E012's to report, and every enqueue refuses it. Metadata
+        is then held to the largest limit the option accepts.
         """
+        self._validate(task)
+
+    def _validate(self, task: Task[..., Any]) -> CleanMetadata | None:
+        """validate_task(), handing back the metadata it cleaned, if any."""
         super().validate_task(task)
         validate_policy(task)
+        if not isinstance(task, PolicyTask):
+            return None
+        limit = (
+            MAX_BYTES_LIMIT
+            if max_bytes_problem(self._metadata_max_bytes_option)
+            else cast("int", self._metadata_max_bytes_option)
+        )
+        return clean_task_metadata(task, limit)
+
+    def _validate_at_enqueue(self, task: Task[..., Any]) -> CleanMetadata | None:
+        """
+        Validate ``task`` for an enqueue, and hand back the metadata the
+        validation cleaned, so that the row stores it without cleaning it
+        again.
+
+        Only this class's own validate_task() can hand it back. One a
+        subclass overrides, or one replaced on the class or the instance,
+        is called as the hook it is, and the row then cleans the metadata
+        for itself.
+        """
+        if getattr(self.validate_task, "__func__", None) is not _VALIDATE_TASK:
+            self.validate_task(task)
+            return None
+        return self._validate(task)
 
     def _row[**P, R](
         self,
@@ -218,6 +321,7 @@ class OxBackend(BaseTaskBackend):
         args: Sequence[Any],
         kwargs: Mapping[str, Any],
         enqueued_at: datetime,
+        cleaned: CleanMetadata | None = None,
     ) -> OxTask:
         """
         Build the unsaved row for one call. The single place that decides
@@ -230,11 +334,24 @@ class OxBackend(BaseTaskBackend):
         this row from here on. The backend's value is read either way, so a
         backend whose MAX_ATTEMPTS is refused (django_ox.E011) refuses every
         enqueue rather than only those that would have inherited it.
+
+        Metadata is stored cleaned, and empty metadata as NULL, the one form
+        empty takes in the column. METADATA_MAX_BYTES is read the same way
+        as MAX_ATTEMPTS, so one that is refused (django_ox.E012) refuses
+        every enqueue.
+
+        ``cleaned`` is the task's metadata as _validate_at_enqueue() cleaned
+        it for this same enqueue. Given it, the row stores it as it is, so one
+        enqueue cleans once and a bulk enqueue cleans once for all its
+        rows, which then share the one cleaned dict. Without it the row
+        cleans the metadata itself.
         """
         from .models import OxTask
 
         inherited = self.max_attempts
+        limit = self.metadata_max_bytes
         declared, _, _ = task_policy(task)
+        metadata = cleaned if cleaned is not None else clean_task_metadata(task, limit)
         return OxTask(
             task_path=task.module_path,
             args=normalize_json(args),
@@ -245,15 +362,16 @@ class OxBackend(BaseTaskBackend):
             backend_name=self.alias,
             run_after=task.run_after,
             max_attempts=inherited if declared is None else declared,
+            metadata=None if metadata.empty else metadata.value,
             enqueued_at=enqueued_at,
         )
 
     def enqueue[**P, R](
         self, task: Task[P, R], args: list[Any], kwargs: dict[str, Any]
     ) -> TaskResult[P, R]:
-        self.validate_task(task)
+        cleaned = self._validate_at_enqueue(task)
 
-        db_task = self._row(task, args, kwargs, timezone.now())
+        db_task = self._row(task, args, kwargs, timezone.now(), cleaned)
         db_task.save(force_insert=True)
 
         from .results import task_result_from_db
@@ -286,13 +404,24 @@ class OxBackend(BaseTaskBackend):
         InvalidTask or a serialiser TypeError leaves the table untouched.
         Primary keys are generated client-side, so the results are built
         from the objects handed to bulk_create without a read back.
+
+        Every row carries the same metadata, cleaned once for the call, so
+        its size is known before the first INSERT, and _rows_per_insert()
+        sizes the INSERTs by it. A task without metadata is written
+        INSERT_CHUNK_SIZE rows at a time, as before metadata existed.
         """
         from .models import OxTask
         from .results import task_result_from_db
 
-        self.validate_task(task)
+        cleaned = self._validate_at_enqueue(task)
+        if cleaned is None:
+            # A validate_task() of a subclass's own hands nothing back.
+            cleaned = clean_task_metadata(task, self.metadata_max_bytes)
         enqueued_at = timezone.now()
-        rows = [self._row(task, args, kwargs, enqueued_at) for args, kwargs in calls]
+        rows = [
+            self._row(task, args, kwargs, enqueued_at, cleaned)
+            for args, kwargs in calls
+        ]
 
         # Pinned to the alias the rows are written through, so the block and
         # the INSERTs share one connection. An unpinned atomic() opens on the
@@ -300,7 +429,9 @@ class OxBackend(BaseTaskBackend):
         # router guards a connection the INSERTs never touch.
         alias = router.db_for_write(OxTask)
         with transaction.atomic(using=alias):
-            OxTask.objects.using(alias).bulk_create(rows, batch_size=INSERT_CHUNK_SIZE)
+            OxTask.objects.using(alias).bulk_create(
+                rows, batch_size=_rows_per_insert(cleaned)
+            )
 
         results = [
             cast("TaskResult[P, R]", task_result_from_db(row, task=task))
@@ -512,6 +643,19 @@ class OxBackend(BaseTaskBackend):
                     id="django_ox.E011",
                 )
             )
+        metadata_problem = max_bytes_problem(self._metadata_max_bytes_option)
+        if metadata_problem is not None:
+            errors.append(
+                checks.Error(
+                    metadata_problem,
+                    hint=(
+                        "METADATA_MAX_BYTES is the most a task's metadata may "
+                        "take as compact UTF-8 JSON. Remove it to use the "
+                        f"default of {DEFAULT_MAX_BYTES}."
+                    ),
+                    id="django_ox.E012",
+                )
+            )
         if verdict.deprecation is not None:
             errors.append(
                 checks.Warning(
@@ -551,3 +695,9 @@ class OxBackend(BaseTaskBackend):
                 )
             )
         return errors
+
+
+#: OxBackend's own validate_task, the one _validate_at_enqueue() can ask for
+#: the metadata it cleaned. Kept from the class as it was defined, so that a
+#: replacement set on the class later is still told apart from it.
+_VALIDATE_TASK = OxBackend.validate_task

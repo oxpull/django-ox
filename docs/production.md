@@ -127,8 +127,7 @@ idle connections after every failed pass.
 
 `run_once()` and `run_tasks()` perform no recovery either inside or
 outside a caller's transaction. Inside `atomic()` or Django `TestCase`,
-or when the caller has disabled autocommit, the claim belongs to the
-caller's transaction and rolls back with it.
+the claim belongs to the caller's transaction and rolls back with it.
 
 `ox_worker --batch` does not finish while recovery is pending. On a shared
 Worker, recovery deferred by another thread's claim does not hold the
@@ -1027,6 +1026,72 @@ For rollback, remove policy declarations, or make imports compatible,
 before returning hosts to 1.4.0. Stored budgets remain on queued rows,
 but old workers do not enforce the new backoff or timeout declarations.
 
+### Rolling out task metadata
+
+[Task metadata](configuration.md#task-metadata) adds one nullable column,
+`metadata`, to the task table in migration `0009_metadata`. Roll it out in
+this order:
+
+1. Run `migrate` on every database that holds django-ox's tables.
+2. Roll every process to the release with task metadata: workers, web
+   processes and anything else that enqueues.
+3. Deploy the code that sets, reads or saves metadata.
+
+Step 1 comes first because the new release names the column when it
+enqueues a task and when it reads one. Step 3 comes last because a 1.10.0
+process has no metadata API.
+
+The migration is one `ALTER TABLE ... ADD COLUMN`. On PostgreSQL and MySQL
+it waits for every open transaction that has touched the task table.
+Enqueues, claims and lease renewals then wait behind it. Give it a lock
+timeout and run it again if it times out. On PostgreSQL:
+
+```
+PGOPTIONS="-c lock_timeout=5s" python manage.py migrate django_ox
+```
+
+libpq ignores `PGOPTIONS` when the connection sets `options` itself. If
+the database's `OPTIONS` in `DATABASES` has an `options` key, add
+`-c lock_timeout=5s` to that value for the migrating command instead.
+
+On MySQL, add `lock_wait_timeout` to the `SET` in the migrating
+connection's `init_command`, as in
+`"init_command": "SET sql_mode='STRICT_TRANS_TABLES', lock_wait_timeout=5"`.
+
+Restart workers straight after step 1 if their PostgreSQL connections use
+prepared statements and are kept between claims. That's
+`server_side_binding` with a `prepare_threshold`, plus a `CONN_MAX_AGE`
+other than 0 or Django's connection pool (`OPTIONS["pool"]`). A worker
+that stays up fails its claims with
+`cached plan must not change result type` until each such connection is
+replaced. Unapplying `0009_metadata` has the same effect.
+
+| Mixed-fleet case | Behaviour |
+| --- | --- |
+| A 1.10.0 producer enqueues a row | The row has no metadata and reads as `{}`. A new worker runs it. |
+| A 1.10.0 worker runs a row that carries metadata | Its writes never name the column, so the row keeps its metadata. |
+| A 1.10.0 worker runs a task that reads `context.metadata` | `AttributeError`. The attempt fails and is retried while attempts remain. |
+| A 1.10.0 process calls `using(metadata=...)` | `TypeError`. `using()` has no such keyword there. |
+| A 1.10.0 process on Django 6.1 unpickles a task or a result the new release pickled | `TypeError` for the task, `ModuleNotFoundError` for the result. The new release unpickles what 1.10.0 pickled. |
+| A process on the new release runs before `migrate` | The database refuses its enqueues and reads, because the column doesn't exist yet. On SQLite and MySQL the claim's first read is refused before anything is written. The row stays READY with no attempt spent. The worker logs `worker_poll_failed`, with a traceback, on every poll until `migrate` runs. On PostgreSQL a worker still claims and runs tasks. It can't store metadata, and the save at the end of an attempt logs `task_metadata_unsaved` with `write_failed`. |
+
+Rolling back to 1.10.0 is a code rollback. Leave `0009_metadata` applied:
+1.10.0 runs against the migrated table. Unapplying the migration drops the
+column and every task's metadata.
+
+To go back to 1.2, run `migrate django_ox 0007` with this release
+installed, before any code rollback. While a task is WAITING the command
+is refused before it unapplies anything. Under 1.10.0 the same command
+unapplies `0008_waiting` alone, and the next `migrate` on this release
+stops with `InconsistentMigrationHistory`. To recover, record
+`0008_waiting` as applied again on the database that holds django-ox's
+tables, which changes no table. Then run `migrate` there, with
+`--database` if it isn't `default`:
+
+```
+python manage.py shell -c "from django.db import connections, router; from django.db.migrations.recorder import MigrationRecorder; from django_ox.models import OxTask; MigrationRecorder(connections[router.db_for_write(OxTask)]).record_applied('django_ox', '0008_waiting')"
+```
+
 ## The lease
 
 A worker that claims a task takes a lease on it: the row records who holds
@@ -1098,7 +1163,11 @@ When an attempt's deadline passes:
   `transaction.atomic()` rolls back, and the thread returns to the pool.
   The worker then drops the thread's database connections, since the
   exception may have landed inside the driver with a statement in flight,
-  and records the outcome on a fresh one. The task may catch `TaskTimeout`
+  and records the outcome on a fresh one. A connection holding an inline
+  `run_once()` caller's transaction, inside `atomic()` or a `TestCase`,
+  stays open. The outcome is written inside that transaction, or
+  `run_once()` raises if the timeout left it unable to go on. The task may
+  catch `TaskTimeout`
   to clean up and then re-raise it. Inside the task the exception is bare:
   `str(exc)` is empty and `exc.timeout` is `None`, and the worker fills both
   in when it records the attempt. A task that catches it and returns is
@@ -1344,7 +1413,13 @@ for lease recovery, matching inline task-interrupt handling.
 
 Inside a caller's atomic block on the worker's database, `run_once()` does not start a lease-renewal thread. Lease renewal also excludes that claim when the Worker is shared with other calls. The claim is uncommitted, so no other connection can see its lease. The caller's transaction protects it until the commit publishes the row with its outcome. The Worker's other rows are renewed as before.
 
-Renewal remains enabled outside an atomic block on that database, including when autocommit is turned off. On MySQL, a `run_once()` call with autocommit off and no atomic block still stalls renewal of a shared Worker's other tasks. Such callers must not share their Worker with other calls.
+Renewal remains enabled outside an atomic block on that database.
+
+`run_once()`, `run_tasks()` and an `execute()` your own code calls refuse the worker's database connection out of autocommit with no atomic block open. That's the state after `transaction.set_autocommit(False)`, or with `"AUTOCOMMIT": False` for that database in `DATABASES`. An `atomic()` block opened in that state is refused too. Django opens it as a savepoint, not as a transaction of its own. On SQLite, when nothing was written before it, its exit commits what it wrote, past the caller's later rollback. On PostgreSQL and MySQL it commits nothing. When the worker's database has `"AUTOCOMMIT": False`, a `TestCase` opens its blocks that way, so it is refused as well. `run_once()` and `run_tasks()` raise `TransactionManagementError` before they claim anything, and `run_tasks()` checks again before every claim. `execute()` raises it before the task runs, so a row claimed in autocommit stays `RUNNING` until the reaper takes it back. No statement is sent, and the caller's transaction is left as it was. Only the worker's database is checked. The attempts `ox_worker` runs on its own threads are never checked: no caller's transaction is open there. Leave any such block, commit or roll back, then turn autocommit back on. Where `"AUTOCOMMIT": False` is the cause, as for a `TestCase`, change that setting instead. To share a transaction with the call, wrap it in `transaction.atomic()` with autocommit on.
+
+A manual transaction on another database isn't refused, and behaves as in 1.10.0. If the attempt times out, the worker closes that connection with the thread's others. The caller's uncommitted writes there are lost without an error. To keep them, wrap the call in `transaction.atomic(using="other")` for that database, with autocommit on.
+
+`ox_worker` needs its database in autocommit, Django's default. Leave `"AUTOCOMMIT"` unset or `True` for that database.
 
 Tasks executing inside a caller's atomic block must not commit behind Django's back, including through raw transaction-control SQL or implicitly committing DDL. Such a commit makes the claim visible while its task is still running, and nothing renews its lease.
 
@@ -1585,6 +1660,79 @@ as anywhere else: make the body idempotent, take an application-level lock the
 task checks on entry, or give the queue a timeout long enough that the backstop
 is not reached in normal operation. What this package adds is that the *record*
 of the task cannot be corrupted while you do it.
+
+## Task metadata
+
+[Task metadata](configuration.md#task-metadata) is written under the
+task's lease. This section covers what a save costs and what a reclaimed
+attempt leaves.
+
+### What a save costs
+
+`save_metadata()` is one UPDATE of one column, on the database that holds
+the task table. It rewrites the whole value, however little changed. It
+renews no lease and touches no indexed column. A save whose value equals
+the last one stored sends no statement.
+
+The worker adds one such UPDATE when an attempt ends, and only for a task
+that takes context and left its dict changed. An attempt that doesn't
+change metadata sends as many statements as in django-ox 1.10.0. Each
+claim fetches the new column once, with the row it claims. The claim's
+reads differ from 1.10.0's like this:
+
+- On SQLite the candidate read also asks each candidate's column for its
+  type. That names the column without reading what it holds. A table
+  without the column refuses the claim before it writes. The read's cost
+  doesn't grow with the metadata of the rows queued behind. The read back
+  of the claimed row returns one more column.
+- On MySQL the locking read returns one more column. The read back after
+  the claim's UPDATE takes only the columns that UPDATE wrote.
+- On PostgreSQL the claim's text is unchanged, and `RETURNING *` returns
+  one more column. A subclass that overrides `claim_filter_q()` without
+  `claim_filter_sql()` claims with a locking read instead, and its reads
+  change as MySQL's do.
+
+Two things bound the cost. Save on a timer and not once per item, as the
+[progress recipe](patterns.md#show-progress-for-a-long-task) does. Keep
+the value small: `METADATA_MAX_BYTES` caps it at 65536 bytes by default.
+
+On MySQL a stored value costs more than its saves. With full row images,
+the default, the binary log records the whole row for every UPDATE. That
+covers the claim, each lease renewal and the outcome write, which never
+change metadata. Each logs the row as it was and as it is: about twice
+the metadata's size, plus the rest of the row. On MySQL 8.4.11
+a row holding 65,536 bytes of metadata logged about 131,500 bytes per
+UPDATE, against a few hundred without.
+
+The limit counts compact UTF-8. SQLite stores non-ASCII text escaped. A
+value at the limit can take three times that in the row, and in every read
+of it.
+
+Reading has a cost too. Each `get_result()` a poller makes is one read of
+the task's row, on the same database.
+
+### What a reclaimed attempt leaves
+
+The reaper writes no metadata. A reclaimed task keeps what was stored
+while its lease held: the value from enqueue and every save that landed.
+Changes the attempt made after its last save are gone. The next attempt
+starts from the stored value.
+
+A save carries the outcome write's fence: the row's id, the attempt's
+lease number and a status of RUNNING or LOST. If the reaper requeued the
+task and the old worker is still running, its next save matches no row.
+It stores nothing and raises `django_ox.exceptions.TaskLeaseLost`. The
+attempt's outcome won't be recorded either. Let the exception propagate,
+so the attempt stops repeating work another attempt may be doing.
+
+A LOST row whose lease number hasn't moved still accepts a save from its
+last holder, as it accepts that holder's outcome. Once an operator retries
+or discards that row, the save is refused.
+
+The stuck-thread path writes no metadata either, because that thread may
+still be changing the dict. Its later saves raise `TaskLeaseLost` too. A
+final-failure record of an attempt that sent a save reads the column once
+after its write, for the `task_finished` receivers.
 
 ## PostgreSQL, MySQL or SQLite
 

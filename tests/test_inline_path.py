@@ -12,6 +12,7 @@ import time
 
 import pytest
 from django.db import connection, connections, transaction
+from django.db.transaction import TransactionManagementError
 
 from django_ox.models import OxTask
 from django_ox.worker import Worker
@@ -148,21 +149,25 @@ class TestRenewalInsideTheCallersTransaction:
         assert started == ["ox-renew-inline"]
 
     @pytest.mark.django_db(transaction=True)
-    def test_renewal_still_runs_with_autocommit_off_and_no_atomic_block(
-        self, worker, monkeypatch
-    ):
-        # The task can commit here, which makes its lease visible while it
-        # is still running, so the lease is renewed as usual.
+    def test_run_once_with_autocommit_off_starts_no_renewal(self, worker, monkeypatch):
+        # Out of autocommit with no atomic block, run_once() is refused before
+        # it claims, so there is no lease to renew and no renewal is started.
         started = renewal_loops(monkeypatch)
         result = tasks.add.enqueue(1, 2)
         transaction.set_autocommit(False)
         try:
-            assert worker.run_once() is True
-            transaction.commit()
+            with pytest.raises(TransactionManagementError, match="out of autocommit"):
+                worker.run_once()
         finally:
+            transaction.rollback()
             transaction.set_autocommit(True)
-        assert started == ["ox-renew-inline"]
-        assert OxTask.objects.get(id=result.id).status == OxTask.Status.SUCCESSFUL
+        assert started == []
+        row = OxTask.objects.get(id=result.id)
+        assert (row.status, row.attempts, row.lease_epoch) == (
+            OxTask.Status.READY,
+            0,
+            0,
+        )
 
     @pytest.mark.django_db(transaction=True, databases=["default", "alt"])
     def test_an_atomic_block_on_another_database_keeps_renewal(

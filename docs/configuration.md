@@ -54,8 +54,9 @@ retry. Add options when you have a reason to.
 | `BACKOFF_INITIAL` | `5` | Initial delay in seconds for the worker's exponential backoff. Used when no task callback decides, including callback errors and task import failures. Validated at worker startup as well as by system checks. |
 | `BACKOFF_MAX` | `600` | Ceiling on the worker's exponential retry delay, in seconds. It does not cap a valid delay returned by a task's backoff callback. Validated at worker startup as well as by system checks. |
 | `TASK_TIMEOUT` | `None` | Default execution timeout in seconds per attempt. `None` means no limit. A task's `timeout` takes precedence, then its queue's `TASK_TIMEOUTS` entry. At the deadline the worker raises `django_ox.exceptions.TaskTimeout` inside a sync task on its own thread; an async task is cancelled. A recorded timeout follows the task's retry policy. A sync task on a thread a coverage tool or debugger is watching is left alone, and `TASK_TIMEOUT_GRACE` is the whole enforcement for it. See [Task timeouts](production.md#task-timeouts). |
-| `TASK_TIMEOUTS` | `{}` | Per-queue timeouts, `{"queue name": seconds}`. A queue in the mapping uses its own value instead of `TASK_TIMEOUT`; `None` exempts tasks that declare no `timeout`. An explicit task timeout still applies on that queue. Every key must be a queue named in `QUEUES`, unless `QUEUES` is `[]`. `Task.using()` overrides only priority, queue name, run-after time, and backend. |
+| `TASK_TIMEOUTS` | `{}` | Per-queue timeouts, `{"queue name": seconds}`. A queue in the mapping uses its own value instead of `TASK_TIMEOUT`; `None` exempts tasks that declare no `timeout`. An explicit task timeout still applies on that queue. Every key must be a queue named in `QUEUES`, unless `QUEUES` is `[]`. `Task.using()` overrides priority, queue name, run-after time, backend and metadata. It cannot set a timeout. |
 | `TASK_TIMEOUT_GRACE` | `30` | Seconds a timed-out attempt gets to stop. A thread still running after that is treated as stuck, which usually means it is in a call that never returns to Python, where the exception cannot land: the worker records the attempt as failed, stops claiming, drains its other tasks and exits with code 75 so its supervisor restarts it. A task that catches `TaskTimeout` has the same deadline to return or raise, and so does a task on a watched thread, where nothing was raised at all. This grace period is worker-wide, including for task-declared timeouts. |
+| `METADATA_MAX_BYTES` | `65536` | The most bytes a task's [metadata](#task-metadata) may take as compact UTF-8 JSON. Use an integer from 1 to 16777216, not a bool. Applied at enqueue and to every value an attempt changes. Empty metadata is never held to it. An invalid value is `django_ox.E012`, and it stops every enqueue and worker startup. This option is provisional. |
 | `WORKER_CLASS` | unset | Dotted path of a `django_ox.worker.Worker` subclass for `ox_worker` to run, on every process it starts. See [Stability](stability.md). |
 | `SCHEDULES` | `{}` | Recurring task definitions. Documented on the [Recurring tasks](recurring-tasks.md) page. |
 | `SCHEDULE_SOURCE` | settings | Dotted path to the class a worker asks for its active schedules. Set it to `django_ox.stored.DatabaseScheduleSource` to read them from the database. See [Schedules in the database](stored-schedules.md). |
@@ -223,9 +224,10 @@ of an earlier attempt's policy.
 
 ### Task copies and backend changes
 
-`Task.using()` still accepts only its standard options: `priority`,
-`queue_name`, `run_after` and `backend`. It preserves the task's class
-and policy, but cannot set the policy fields.
+`Task.using()` accepts its standard options: `priority`, `queue_name`,
+`run_after` and `backend`. On a `PolicyTask` it also accepts
+[`metadata`](#task-metadata). It preserves the task's class and policy,
+but cannot set the policy fields.
 
 `dataclasses.replace()` can set policy fields on a `PolicyTask` and
 revalidates them. Only a replaced `max_attempts` is persisted at enqueue.
@@ -256,8 +258,8 @@ On supported framework versions, use `OxBackend` or the policy-aware
 declaring modules. Stock framework test backends do not accept these
 declarations.
 
-django-stubs 6.1.1 does not include the forwarded keywords in its `task`
-overloads. On Django 6.1 with django-stubs 6.1.1, mypy does not recognise
+django-stubs 6.1.2 does not include the forwarded keywords in its `task`
+overloads. On Django 6.1 with django-stubs 6.1.2, mypy does not recognise
 the forwarded policy keywords. The following suppression also covers strict
 mypy's `untyped-decorator` error:
 
@@ -271,6 +273,356 @@ as `enqueue()` lose argument checking. It does not enable policy
 declarations on Django 6.0 or on an unsupported backend. Django 5.2 with
 django-tasks 0.12+ needs no ignore; adding one can fail checks for unused
 ignores.
+
+Import `task` from `django_ox` instead and mypy needs no ignore, and the
+task keeps its argument types. `django_ox.task` is the framework's own
+decorator with types for `PolicyTask`; see
+[Django versions and typing](#django-versions-and-typing). It's the same
+object at runtime, so Django 6.0 still rejects the keywords.
+
+## Task metadata
+
+Task metadata is a dict of JSON values stored on a task's row. Use it for
+progress a browser can poll, or for a trace id that stays with the task.
+The producer can set it at enqueue, and the running task reads, changes
+and saves it. Only the attempt that holds the task's lease can save, so a
+reclaimed attempt can't overwrite its successor. Any code holding the
+result reads it back.
+
+```python
+from django.tasks import task
+
+
+@task(takes_context=True)
+def import_rows(context, row_ids):
+    context.metadata["total"] = len(row_ids)
+    for done, row_id in enumerate(row_ids, start=1):
+        import_row(row_id)
+        context.metadata["done"] = done
+        if done % 100 == 0:
+            context.save_metadata()
+```
+
+```python
+result = import_rows.using(metadata={"source": "upload"}).enqueue(row_ids)
+
+result.refresh()
+result.metadata  # {"source": "upload", "total": 250, "done": 200}
+```
+
+On Django 5.2, import `task` from `django_tasks` instead. The column comes
+with migration `0009_metadata`; see
+[Rolling out task metadata](production.md#rolling-out-task-metadata).
+[Show progress for a long task](patterns.md#show-progress-for-a-long-task)
+is a full recipe, and it covers what a retry does to the count.
+
+Task metadata is provisional. It follows the names in the pull request
+for Django ticket 37400 and in django-tasks 0.11. It makes no promise of
+compatibility with whatever Django core eventually ships. See
+[API stability](stability.md#provisional-task-metadata).
+
+### Where metadata is set and read
+
+The producer sets metadata with `using()`. Three other surfaces read or
+save it:
+
+| Surface | Runs in | Behaviour |
+| --- | --- | --- |
+| `task.using(metadata={...})` | The producer | Sets the dict the row starts with. The INSERT that enqueues the task stores it. |
+| `context.metadata` | A task declared with `takes_context=True` | The row's dict as the attempt found it. Change it in place. The worker stores it when the attempt ends. |
+| `context.save_metadata()` | The same task | Stores the dict now and replaces what the row holds. In an `async def` task, use `await context.asave_metadata()`. |
+| `result.metadata` | Any code holding a result | A copy of the row's dict from when the result was built. `refresh()` and `arefresh()` read it again. |
+
+With `using(metadata=...)`, `None` is the default and keeps the task's
+metadata. An empty dict clears it. Any other dict replaces it whole, and
+nothing is merged. `using()` copies the dict, so a later change to yours
+doesn't reach the task. A task's own metadata is empty unless
+`@task(metadata={...})` declared a default;
+[Django versions and typing](#django-versions-and-typing) has that
+keyword. `enqueue()`, `aenqueue()` and `django_ox.bulk.enqueue_many()`
+store it, and `enqueue_many()` gives every row the same dict and every
+result its own copy.
+
+Every result django-ox builds is a `django_ox.OxTaskResult`, and every
+context it passes to a task is a `django_ox.OxTaskContext`. They subclass
+the framework's `TaskResult` and `TaskContext` and add metadata.
+`OxBackend.supports_metadata` is `True`. That is the flag the pull
+request for ticket 37400 gives a backend that stores metadata.
+
+Inside a task, `context.metadata` is the same dict as
+`context.task_result.metadata`. Change it in place: assigning to
+`context.metadata` raises `dataclasses.FrozenInstanceError`. A retry
+starts from the last value stored, whichever attempt stored it.
+
+The optional `oxpull` app stores metadata the same way. A batch member
+and a workflow node keep the metadata they were added with, a WAITING
+node included. A unique task's deduplicated enqueue returns the pending
+task's result, and the new call's metadata is dropped. A batch or workflow
+callback is stored as its dotted path, so `create()` refuses a
+`using(metadata=...)` copy, as it refuses any `using()` override. On Django
+6.1, declare a callback's metadata with `@task(metadata={...})`. On Django
+6.0 and 6.1 alike, a module-level name bound to the copy keeps it:
+`notify = notify.using(metadata={...})`.
+
+### When the column is written
+
+Three events write the `metadata` column, and nothing else does:
+
+| Event | Write |
+| --- | --- |
+| Enqueue | The INSERT stores the task's metadata. Empty metadata is stored as NULL and reads as `{}`. |
+| `save_metadata()` or `asave_metadata()` | One UPDATE of the `metadata` column alone. A value equal to the last one stored sends no statement. |
+| The attempt ends in success, retry, final failure or timeout | One such UPDATE just before the outcome write. Only for a task that takes context and left its dict changed. |
+| The worker gives up on a stuck thread after `TASK_TIMEOUT_GRACE` | None. That thread may still be changing the dict. |
+| The reaper reclaims the task | None. The row keeps the last value stored. |
+| Retry or discard, through `django_ox.actions`, `ox_retry`, `ox_discard` or the admin | None. The row keeps its metadata. |
+| `ox_prune` deletes the row | The metadata goes with it. |
+
+A task without context, or one that leaves its metadata unchanged, adds
+no statement to its attempt. The attempt sends as many statements as in
+django-ox 1.10.0, and its claim fetches the new column once, with the row
+it claims. [What a save costs](production.md#what-a-save-costs) names the
+reads that changed.
+
+Inside a caller's transaction each of these UPDATEs runs in a savepoint.
+A caller's transaction is an `atomic()` block around `run_once()`, or
+`run_tasks()` in a `TestCase`. A savepoint the task opens there itself, with
+`transaction.savepoint_create()` (`savepoint()` before Django 6.1), can
+undo a save without the attempt seeing it. So an attempt that saved
+there, and then left its dict as it saved it, reads the column once when
+it ends. It saves again if the row lost the value.
+
+A thread the task starts can save through the same context. The save runs
+on that thread's own connection. If the thread has none open, the save
+opens one and closes it again. Once such a thread has saved, every later
+save in the attempt is sent, changed or not. So is the worker's save at
+the end. Join those threads before the task returns. The attempt's last
+save is the worker's own, just before it writes the outcome. Once it
+begins, a save the context is asked for raises `RuntimeError` and sends
+nothing, even one a thread prepared earlier. A thread's save already on
+its way to the database can still land after it. A sync task can also
+start its own event loop and await `asave_metadata()` there. That save
+runs the same way, on the thread asgiref shares across the process.
+
+The write at the end of an attempt never decides the outcome. If the dict
+breaks a rule below, the worker logs `task_metadata_unsaved` at ERROR and
+the row keeps the last value stored. If the UPDATE raises, the worker logs
+the same event with the reason `write_failed`. The row may or may not hold
+the new value then. An UPDATE that finds its connection lost gets one more
+try on a new connection before anything is logged. In every case the
+worker writes the outcome next, as the task body earned it.
+
+### Values and the size limit
+
+The same rules apply at enqueue, on every save and when an attempt ends:
+
+- The top level is a `dict`.
+- Values are normalized as task arguments are: a tuple becomes a list and
+  bytes become text. A value JSON can't hold, such as a set, is refused.
+- Every key is a string, at every depth.
+- Every float is finite. NaN and infinity are refused.
+- Every integer is from `-2**63` to `2**64 - 1`. Store a larger number,
+  such as a 128-bit trace id, as a string.
+- No key or string holds a NUL character or a lone surrogate.
+- Dicts and lists nest at most 32 deep, counting the top-level dict as 1.
+- The value takes at most `METADATA_MAX_BYTES` bytes, 65536 by default.
+  Its size is the UTF-8 length of its compact JSON text.
+
+A value an attempt leaves exactly as it found it is never checked again.
+It isn't sent or reported either, whatever limit this worker has. Empty
+metadata is never held to the limit, so a limit below 6 admits only empty
+metadata.
+
+The rules go further than the check task arguments get. They refuse
+nested non-string keys, NaN, infinity, integers below `-2**63` or above
+`2**64 - 1`, NUL characters and lone surrogates. A supported database
+rejects each of those or returns it changed.
+
+The rules don't promise that a value reads back in the form it was saved.
+PostgreSQL returns a float of magnitude 1e16 or more as an integer, and
+`-0.0` as `0.0`. PostgreSQL and MySQL return an object's keys in their
+own order. SQLite stores non-ASCII text escaped, so a value can take up to
+three times its counted size in the row. The rules don't cover everything
+a database can refuse either. For such a value `save_metadata()` raises
+the database's own error.
+
+A save that breaks a rule raises `TypeError` or `ValueError` and stores
+nothing. `using(metadata=...)`, `@task(metadata={...})` and enqueue raise
+the framework's `InvalidTask` (`InvalidTaskError` on the backport) with
+the same message. These are the messages for representative invalid
+values:
+
+```text
+metadata must be a dict. Got list.
+```
+
+```text
+metadata keys must be strings. metadata['a'] has the key 1, which is int; it would read back as a string, or not be stored at all.
+```
+
+```text
+metadata is 70008 bytes as JSON, more than the 65536-byte limit (OPTIONS['METADATA_MAX_BYTES']).
+```
+
+```text
+metadata integers must be from -2**63 to 2**64 - 1: metadata['trace_id'] is 18446744073709551616, outside the range MySQL keeps exactly. Store it as a string.
+```
+
+Keys that start with `_ox` are reserved for django-ox. The reservation
+is a convention, and nothing enforces it. The pull request for ticket
+37400 reserves every key that starts with an underscore. It keeps
+`_django` for Django and lets a backend choose its own underscore prefix.
+django-ox stores and returns such a key like any other. Don't start your
+own keys with an underscore.
+
+### What is refused
+
+After enqueue, only the attempt that holds the task's lease writes
+metadata. Each write replaces the whole value, so a second writer would
+overwrite the first without an error.
+
+| Refused | Result |
+| --- | --- |
+| A save from outside a running attempt | No backend method saves by result id. A context built by hand, a copy of a context, or one kept after its attempt ended raises `RuntimeError`. The attempt ends with the worker's own last save, just before the outcome write. |
+| A save inside a transaction the task opened on the worker's database | `RuntimeError`. Save after the `transaction.atomic()` block. |
+| `save_metadata()` called on an event loop: an `async def` task's own, or one the task started with `asyncio.run()` | Django's `SynchronousOnlyOperation`. Await `context.asave_metadata()` there. |
+| A save from a thread the task started, or `asave_metadata()` on a loop it started, when the caller's transaction holds the claim | `RuntimeError`. Those saves write on another thread's connection, which can't see the uncommitted claim. |
+| A save after the attempt lost its lease | `django_ox.exceptions.TaskLeaseLost`. Nothing is stored. |
+| A `metadata` key in a `SCHEDULES` entry | `django_ox.E002`. A stored schedule has no metadata field either. |
+
+**The task's own transaction.** A save there would stay invisible until
+the transaction commits. It would also hold a lock on the task's row.
+Lease renewal covers every task the worker is running in one statement,
+and that statement would wait on the lock. A save with nothing new to
+store returns before this check, so the refusal shows only once the dict
+has changed. Once a thread the task started has saved, every save is
+sent. One inside the task's own transaction is then refused even when
+unchanged. The worker's own save at the end of the attempt still runs.
+
+**A lost lease.** `TaskLeaseLost` means the reaper, an operator or the
+stuck-thread path took the task from this attempt. The attempt's outcome
+won't be recorded either, and the task may be running again elsewhere. Let
+the exception propagate. The first refused save logs
+`task_metadata_lease_lost`. Later saves in that attempt raise again and
+send no statement.
+
+**Schedules.** A schedule entry can't set metadata. A default declared
+with `@task(metadata={...})` still reaches the rows a schedule enqueues.
+
+### Results and signals
+
+`result.metadata` is a copy that result owns. Changing it stores nothing,
+and `refresh()` replaces it with the row's value. NULL, and any stored
+value that isn't a JSON object, read as `{}`.
+
+Two results don't own their copy. One is `context.task_result` while its
+attempt runs. Its `metadata` is the dict the task is changing, and
+`refresh()` there reloads everything else and leaves that dict alone. Once
+the attempt has lost its lease, `refresh()` there reloads whatever the
+reaper or a later attempt wrote.
+
+The other is a result from `django_ox.testing.DummyBackend`. That
+backend's `get_result()` hands back the result it keeps, as the
+framework's does, so that result's `metadata` is the backend's own. A
+result's `refresh()` there takes a normalized copy of it, and raises
+`TypeError` for a value the rules refuse, such as a set.
+
+`result.task.metadata` isn't the row's metadata. It's what the task was
+declared or enqueued with, and no save changes it. Read `result.metadata`.
+
+Don't change `task_result.metadata` in a signal receiver. `task_started`
+passes the result that a `takes_context` task's context reads. A change
+made there becomes the task's metadata and is stored when the attempt
+ends. `task_finished` receivers and backoff callbacks see the metadata the
+attempt stored.
+
+### Django versions and typing
+
+Everything except the decorator keyword works on every supported Django
+version:
+
+| Surface | Django 5.2 with django-tasks 0.12+ | Django 6.0 | Django 6.1 |
+| --- | --- | --- | --- |
+| `using(metadata=...)`, `context.metadata`, both save methods, `result.metadata` | supported | supported | supported |
+| `@task(metadata={...})` | supported | not supported | supported |
+
+`@task(metadata={...})` declares a default for every enqueue of that
+task. `using(metadata=...)` replaces the default whole and never merges
+into it. Django 6.0 doesn't forward the keyword, and the module fails at
+import with:
+
+```text
+TypeError: task() got an unexpected keyword argument 'metadata'
+```
+
+Only a `PolicyTask`, the class `OxBackend` builds, carries metadata. A
+plain framework `Task` rebound with `.using(backend=...)` enqueues with
+none, and its `using()` raises `TypeError` for the `metadata` keyword. A
+`PolicyTask` that carries metadata can't move to a backend that keeps
+none: `using(backend=...)` raises `InvalidTask`
+(`Backend does not support metadata.`). A copy made with
+`using(metadata=...)` hashes like the task it came from and compares
+unequal to it.
+
+`django_ox.task` gives a type checker the metadata surface. It's the
+framework's own `task` decorator, the same object, so importing it works
+on every supported Django version. Its types say that it builds a
+`PolicyTask`, takes `metadata` and the policy keywords, and gives a
+`takes_context` function an `OxTaskContext`. They cover every call shape
+the framework's decorator takes: `@task`, `@task(...)`,
+`task(function, ...)` and `task(function=...)`. That task's `enqueue()`,
+`aenqueue()`, `get_result()` and `aget_result()` are typed as returning
+`OxTaskResult`, and `django_ox.bulk.enqueue_many()` of it as returning a
+list of them. `context.task_result` is typed as an `OxTaskResult` too.
+This passes mypy's strict mode with no ignore and no cast:
+
+```python
+from django_ox import OxTaskContext, task
+
+
+@task(takes_context=True)
+def import_rows(context: OxTaskContext, row_ids: list[int]) -> None:
+    context.metadata["total"] = len(row_ids)
+    context.save_metadata()
+
+
+result = import_rows.using(metadata={"source": "upload"}).enqueue([1, 2, 3])
+progress = result.metadata
+```
+
+The types describe django-ox's own backends and change nothing at runtime.
+Django 6.0's decorator still raises `TypeError` for `metadata` and the
+policy keywords. A task declared for another backend is typed as a
+`PolicyTask` and built as that backend's own class.
+
+Five cases type differently from what runs:
+
+- An `async def` task's `result.return_value` is typed as a coroutine, as
+  django-stubs types it. At runtime it's the awaited value.
+- `takes_context` set from a `bool` variable, not a literal, matches no
+  overload, as with django-stubs.
+- On Django 5.2 the types are django-stubs' `django.tasks` classes, not
+  the backport's. An `OxTaskResult` isn't assignable to
+  `django_tasks.TaskResult`, and a function annotated with
+  `django_tasks.TaskContext` is an `arg-type` error under
+  `@task(takes_context=True)`.
+- `result.task.metadata` is an `attr-defined` error, since a result's task
+  can be a framework `Task` rebound from another backend. Narrow it with
+  `isinstance(result.task, PolicyTask)`, or read `result.metadata`.
+- `django_ox.bulk.enqueue_many()` of a `PolicyTask` is typed as a list of
+  `OxTaskResult`. A list is invariant, so annotate what it returns as a
+  `Sequence` of `TaskResult`. A `list` of `TaskResult` is an `assignment`
+  error.
+
+The framework's own `task` is typed by django-stubs 6.1.2 and by the
+backport for classes that have no metadata. With it, mypy needs three
+things:
+
+- `# type: ignore[arg-type]` on the decorator line, for an `OxTaskContext`
+  parameter.
+- `# type: ignore[call-arg]` on `using(metadata=...)`.
+- A cast to `OxTaskResult[Any, Any]` before reading `metadata`. Strict
+  mode refuses a bare `OxTaskResult`.
 
 ## ox_worker
 
@@ -454,6 +806,14 @@ serialization failure runs again in a new transaction, three attempts in all.
 If it still fails, `ox_prune` stops and exits non-zero. The batches it deleted
 before that stay deleted. Run it again and it deletes the rest. Called inside
 a transaction of your own, it doesn't retry, and the error reaches you.
+
+Without a delete receiver, rows are deleted without their metadata being
+read. A `pre_delete` or `post_delete` receiver for task rows, or for every
+model, makes each batch load whole first, metadata included. With batches
+of 1,000 rows, each holding 63 KB of structured metadata, the command's
+Python heap peaked at about 330 MB. Each value held a list of 880 small
+dicts. With `--batch-size 100` it peaked at 33 MB, so lower the batch size
+when rows carry large metadata.
 
 ## ox_health
 
@@ -675,6 +1035,11 @@ The optional app provides these 19 checks:
   These values could not be used successfully under the supported database
   settings. The ceilings are 32767 on PostgreSQL, 65535 on MySQL in strict
   mode, and 9223372036854775807 on SQLite.
+- `django_ox.E012`: `METADATA_MAX_BYTES` is not an integer from 1 to
+  16777216, or is a bool. Every enqueue on that backend and worker startup
+  raise `ImproperlyConfigured` with the same message. Remove the option to
+  use the default of 65536. This check is provisional, with
+  [task metadata](#task-metadata).
 - `django_ox.W003`: `BACKOFF_INITIAL` and `BACKOFF_MAX` are both set to valid
   numbers and the initial delay is above the cap. Every retry using the
   worker's exponential backoff then waits `BACKOFF_MAX`, so the configured
@@ -708,6 +1073,7 @@ At startup, the worker validates schedules, the schedule source,
 `TASK_TIMEOUT`, `TASK_TIMEOUTS`, `TASK_TIMEOUT_GRACE`, `MAX_ATTEMPTS` and
 the effective `BACKOFF_INITIAL` and `BACKOFF_MAX` values, including with
 `ox_worker --skip-checks`. Invalid values in this set stop startup.
+`METADATA_MAX_BYTES` is validated there too.
 `LOCK_TIMEOUT` validation runs through the `django_ox.E010` system check.
 Database acceptance of a schedule's arguments is determined at dispatch.
 A schedule-scoped failure is logged as `schedule_dispatch_error`, and the
@@ -717,7 +1083,8 @@ connection remains usable.
 Invalid per-task policy fields raise the framework's `InvalidTask`
 (`InvalidTaskError` on the backport) when the task is built, normally at
 import. They are not system-check messages. Valid task overrides and valid
-test-backend configurations add no system-check warning.
+test-backend configurations add no system-check warning. Invalid task
+metadata raises the same exception when the task is built or enqueued.
 
 ## Read replicas
 

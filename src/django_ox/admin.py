@@ -247,6 +247,35 @@ def _format_age(seconds: float | None) -> str:
     return " ".join(parts)
 
 
+class _TaskChangeList(ChangeList):
+    """
+    The task changelist, the rows of its page read without their metadata.
+
+    Django reads every column of every row on a page, and the list shows
+    seven of them. Metadata is the one column a row can hold tens of
+    kilobytes in, and nothing the list shows comes from it, so the page's
+    read leaves it in the database. The detail page reads it. A subclass that
+    adds ``metadata`` to ``list_display`` gets it read with the page again.
+
+    Only the page's read. get_queryset() is also the queryset an action is
+    handed, and it keeps every column: an action may read any of them, and a
+    delete action hands each row it deletes to the pre_delete and post_delete
+    receivers. A deferred column is read there with a query of its own, which
+    in post_delete finds the row already gone.
+    """
+
+    def get_results(self, request: HttpRequest) -> None:
+        if "metadata" in self.list_display:
+            super().get_results(request)
+            return
+        whole = self.queryset
+        self.queryset = whole.defer("metadata")
+        try:
+            super().get_results(request)
+        finally:
+            self.queryset = whole
+
+
 @admin.register(OxTask)
 class OxTaskAdmin(_ModelAdmin):
     list_display = (
@@ -268,6 +297,7 @@ class OxTaskAdmin(_ModelAdmin):
         "task_path",
         "args",
         "kwargs",
+        "metadata",
         "queue_name",
         "priority",
         "takes_context",
@@ -289,7 +319,10 @@ class OxTaskAdmin(_ModelAdmin):
         "attempt_errors",
     )
     fieldsets = (
-        (None, {"fields": ("id", "task_path", "args", "kwargs", "status")}),
+        (
+            None,
+            {"fields": ("id", "task_path", "args", "kwargs", "metadata", "status")},
+        ),
         (
             "Queue",
             {
@@ -367,6 +400,9 @@ class OxTaskAdmin(_ModelAdmin):
         detail page for one that exists reports it as deleted.
         """
         return super().get_queryset(request).using(router.db_for_write(self.model))
+
+    def get_changelist(self, request: HttpRequest, **kwargs: Any) -> type[ChangeList]:
+        return _TaskChangeList
 
     def get_urls(self) -> list[Any]:
         urls = super().get_urls()

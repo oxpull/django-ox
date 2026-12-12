@@ -2,8 +2,8 @@
   "$schema": "https://context7.com/schema/context7.json",
   "url": "https://context7.com/oxpull/django-ox",
   "public_key": "pk_bMEQ94xqHcqvERACC7UDy",
-  "projectTitle": "django-ox",
-  "description": "Database-backed worker backend for Django's Tasks framework (django.tasks), on Django 5.2 LTS and later. Background tasks run on the database you already have. No broker to provision or back up.",
+  "projectTitle": "django-ox: Django Tasks backend and worker (database-backed task queue)",
+  "description": "Database-backed task queue for Django's Tasks framework, on Django 5.2 LTS and later. Backend and worker for background tasks without Redis or RabbitMQ. An alternative to Celery.",
   "folders": [
     "docs"
   ],

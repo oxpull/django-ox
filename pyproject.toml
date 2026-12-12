@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "django-ox"
 version = "1.10.0"
-description = "Django tasks in your database, with retries and automatic recovery when a worker dies."
+description = "Database-backed task queue for Django's Tasks framework: backend and worker with retries and recovery when workers die."
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]

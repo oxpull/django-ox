@@ -1,18 +1,18 @@
 # django-ox
 
-> Run Django background tasks in the database you already use. django-ox is
-> a database-backed worker for Django's Tasks framework, on Django 5.2 LTS
-> and later. Get transactional enqueue, retries, dead-worker recovery,
-> priorities, deferred tasks, recurring and admin-editable stored schedules,
-> heartbeats, metrics and attempt timeouts. Per-task policy declarations
-> use Django 6.1 or Django 5.2 with django-tasks 0.12+; Django 6.0 supports
-> bare tasks. Import schedules from django-celery-beat's database scheduler
-> tables. Your Django database handles the queue. BSD 3-Clause.
-> django-ox 1.9.0 and later include unique tasks, batches, rate limiting and
-> provisional workflows through the optional `oxpull` app, on Django 6.0+.
-> django-ox 1.10.0 adds provisional concurrency limits to that app.
-> Package name on PyPI: django-ox. Main app label: django_ox.
-> Optional app label: oxpull.
+> django-ox is a database-backed task queue for Django's Tasks framework, on
+> Django 5.2 LTS and later. Backend and worker for background tasks without
+> Redis or RabbitMQ. Get transactional enqueue, retries, dead-worker
+> recovery, priorities, deferred tasks, recurring and admin-editable stored
+> schedules, heartbeats, metrics and attempt timeouts. Per-task policy
+> declarations use Django 6.1 or Django 5.2 with django-tasks 0.12+; Django
+> 6.0 supports bare tasks. Import schedules from django-celery-beat's
+> database scheduler tables. Your Django database handles the queue. BSD
+> 3-Clause. django-ox 1.9.0 and later include unique tasks, batches, rate
+> limiting and provisional workflows through the optional `oxpull` app, on
+> Django 6.0+. django-ox 1.10.0 adds provisional concurrency limits to that
+> app. Package name on PyPI: django-ox. Main app label: django_ox. Optional
+> app label: oxpull.
 
 **Current release: django-ox 1.10.0, uploaded to PyPI on 2026-11-24.**
 

@@ -188,8 +188,14 @@ class TestClaiming:
     def test_cas_claim_skips_stale_candidate(self, worker, monkeypatch):
         from django.db import connections
 
+        class Stale(list):
+            """Rows as they were read, standing in for the candidate query."""
+
+            def defer(self, *fields):
+                return self
+
         add.enqueue(1, 2)
-        stale = list(OxTask.objects.all())
+        stale = Stale(OxTask.objects.all())
 
         # Force the compare-and-set path, then simulate another worker
         # claiming and requeueing the row between fetch and UPDATE.

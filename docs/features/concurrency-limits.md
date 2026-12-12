@@ -160,12 +160,12 @@ Semantics, all deliberate:
 - **Rate limits and concurrency limits combine.** A task blocked by either
   is not claimed. A workflow node must still pass the workflow gate.
 - **Inside a caller's transaction the bound is not promised.** With
-  `run_once()` inside `transaction.atomic`, `run_tasks()` under a
-  `TestCase`, or `AUTOCOMMIT: False`, the count reads that transaction's
-  view. On MySQL's default REPEATABLE READ that is a snapshot, which hides
-  other processes' claims and completions since it was taken. The caller's
-  own uncommitted claims are visible to its own count, and invisible to
-  every other process until it commits.
+  `run_once()` inside `transaction.atomic` or `run_tasks()` under a
+  `TestCase`, the count reads that transaction's view. On MySQL's default
+  REPEATABLE READ that is a snapshot, which hides other processes' claims
+  and completions since it was taken. The caller's own uncommitted claims
+  are visible to its own count, and invisible to every other process until
+  it commits.
 - **A count that fails claims nothing in that pass.** `run()` logs
   `worker_poll_failed` and tries again on the next pass; `run_once()`
   raises.

@@ -63,6 +63,11 @@ class OxTask(models.Model):
     # Each entry: {"exception_class_path": str, "traceback": str}.
     errors = models.JSONField(default=list, blank=True)
     worker_ids = models.JSONField(default=list, blank=True)
+    # Task metadata: what enqueue set and what the attempt holding the lease
+    # last saved. Nullable with no default, because a producer on a release
+    # from before this column inserts rows without it. NULL is the only form
+    # empty metadata is stored in, and reads as {}.
+    metadata = models.JSONField(null=True, blank=True)
 
     enqueued_at = models.DateTimeField()
     started_at = models.DateTimeField(null=True, blank=True)

@@ -21,6 +21,7 @@ __all__ = [
     "DUMMY_BACKEND_PATH",
     "HAS_CORE_TASKS",
     "IMMEDIATE_BACKEND_PATH",
+    "TASK_REFRESH_ATTRS",
     "BaseTaskBackend",
     "DummyBackend",
     "ImmediateBackend",
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from django.tasks.backends.dummy import DummyBackend
     from django.tasks.backends.immediate import ImmediateBackend
     from django.tasks.base import (
+        TASK_REFRESH_ATTRS,
         Task,
         TaskContext,
         TaskError,
@@ -87,6 +89,7 @@ else:
         from django.tasks.backends.dummy import DummyBackend
         from django.tasks.backends.immediate import ImmediateBackend
         from django.tasks.base import (
+            TASK_REFRESH_ATTRS,
             Task,
             TaskContext,
             TaskError,
@@ -115,6 +118,7 @@ else:
             from django_tasks.backends.dummy import DummyBackend
             from django_tasks.backends.immediate import ImmediateBackend
             from django_tasks.base import (
+                TASK_REFRESH_ATTRS,
                 Task,
                 TaskContext,
                 TaskError,

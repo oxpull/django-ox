@@ -417,6 +417,8 @@ Workflows do write task rows. They insert blocked nodes as WAITING tasks. Cancel
 `OxpullBackend`, its unique-task and rate-limit options, `OxpullWorker`, the unique-task decorator and the documented batches API are stable. These surfaces are provisional:
 
 - Per-task policy: `PolicyTask`, `BackoffCallback`, and the `max_attempts`, `backoff` and `timeout` fields accepted through `@task`.
+- `django_ox.task`, the framework's own `task` decorator, typed for django-ox.
+- Task metadata: `context.metadata` and its save methods, `result.metadata`, the `metadata` keyword, `OxTaskContext`, `OxTaskResult`, `supports_metadata`, `METADATA_MAX_BYTES`, `django_ox.E012`, `TaskLeaseLost` and the `task_metadata_*` log events.
 - The testing helpers `django_ox.testing.run_tasks()` and `django_ox.testing.assert_task_count()`.
 - The `ox_retry` and `ox_discard` management commands.
 - Concurrency limits: the `CONCURRENCY_LIMITS` option, the checks `oxpull.E010`, `oxpull.E011` and `oxpull.W008`, the `concurrency_limit_*` log events and the documented bound.

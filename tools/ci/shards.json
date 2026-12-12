@@ -59,6 +59,9 @@
       "tests_oxpull/test_concurrency_cost.py",
       "tests_oxpull/test_concurrency_hazard_mysql_repeatable_read_inside_a_caller_s_transaction.py",
       "tests_oxpull/test_concurrency_limits.py",
+      "tests_oxpull/test_metadata.py",
+      "tests_oxpull/test_metadata_callbacks.py",
+      "tests_oxpull/test_metadata_mixed_fleet.py",
       "tests_oxpull/test_rate_limit_names.py",
       "tests_oxpull/test_rate_limits.py",
       "tests_oxpull/test_workflows_hazard_prune_ungates.py",
@@ -68,6 +71,7 @@
       "tests_oxpull/test_workflows_hazard_mysql_release_dependents_and_the_cancellation.py",
       "tests_oxpull/test_workflows_hazard_nodes_the_reconciler_cancels_emit_no_task.py",
       "tests_oxpull/test_workflows_hazard_seal_lock.py",
+      "tests_oxpull/test_workflows_manual_transaction.py",
       "tests_oxpull/test_workflows_outcomes.py",
       "tests_oxpull/test_workflows_waiting.py"
     ],

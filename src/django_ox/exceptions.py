@@ -42,6 +42,21 @@ class TaskTimeout(TimeoutError):
         self.timeout = timeout
 
 
+class TaskLeaseLost(Exception):
+    """
+    Raised by save_metadata() and asave_metadata() when the attempt calling
+    them no longer holds its task's lease.
+
+    The reaper or an operator has taken the row away from this attempt, or
+    the watchdog has given up on its thread. The row's lease number has
+    moved on, or the row is no longer RUNNING or LOST, so the save's fence
+    matches nothing. The save stored nothing, and nothing else this attempt
+    records will land either, its outcome included: the same fence turns
+    those away. The task may be running again elsewhere. Let it propagate;
+    work done after it is work no record will show.
+    """
+
+
 class StoredValueUnreadable(Exception):
     """
     A row django-ox stores holds a value that cannot be read back.

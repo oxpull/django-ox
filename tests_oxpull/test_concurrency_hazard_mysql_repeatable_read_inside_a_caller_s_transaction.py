@@ -4,10 +4,10 @@ A concurrency count inside a caller's transaction reads that transaction's view.
 docs/features/concurrency-limits.md says, under the guarantee's semantics:
 
     Inside a caller's transaction the bound is not promised. With
-    `run_once()` inside `transaction.atomic`, `run_tasks()` under a
-    `TestCase`, or `AUTOCOMMIT: False`, the count reads that transaction's
-    view. On MySQL's default REPEATABLE READ that is a snapshot, which hides
-    other processes' claims and completions since it was taken.
+    `run_once()` inside `transaction.atomic` or `run_tasks()` under a
+    `TestCase`, the count reads that transaction's view. On MySQL's default
+    REPEATABLE READ that is a snapshot, which hides other processes' claims
+    and completions since it was taken.
 
 This file documents that sentence on MySQL; it is not a guarantee test. The
 caller opens a transaction and reads once, which fixes its read view under

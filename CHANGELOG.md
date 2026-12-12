@@ -86,6 +86,15 @@ django-ox's tables, which changes no table. Then run `migrate` there, with
 python manage.py shell -c "from django.db import connections, router; from django.db.migrations.recorder import MigrationRecorder; from django_ox.models import OxTask; MigrationRecorder(connections[router.db_for_write(OxTask)]).record_applied('django_ox', '0008_waiting')"
 ```
 
+### Security
+
+- The KEDA example's `requirements.txt` now pins Django 6.1.4, up from
+  6.1.3. GitHub lists seven advisories against Django 6.1.3, each fixed
+  in 6.1.4. It rates one critical: GHSA-c7wh-8726-4mmj, SQL injection in
+  `range` and `in` lookups with percent signs. django-ox itself pins no
+  Django version. The recorded run on the KEDA autoscaling page used
+  6.1.3 and stays as recorded.
+
 ### Added
 
 - Task metadata, a dict of JSON values stored on a task's row.

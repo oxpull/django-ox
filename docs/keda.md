@@ -337,6 +337,8 @@ fresh cluster. The machine was an Apple M1 Max Mac (Docker Desktop VM, 6 CPUs). 
 | gunicorn | 27.0.1 |
 | django-ox | 1.9.1 as built from the repository's main branch, unreleased changes included |
 
+The example's `requirements.txt` now pins Django 6.1.4, a security release Django issued after this run.
+
 KEDA 2.21 is tested against Kubernetes v1.34 to v1.36. `check.py` warns when your kind version differs
 from the recorded one. The check runs on demand and is not part of django-ox's CI, so rerun it after you
 change a version.

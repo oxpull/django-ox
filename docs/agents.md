@@ -246,8 +246,9 @@ and [earlier security advisory](https://github.com/oxpull/django-ox/security/adv
   `transaction.on_commit()` around it. Rows written on another connection
   give two transactions.
 - Many calls of one task go through `django_ox.bulk.enqueue_many(task,
-  [(args, kwargs), ...])`: one INSERT per 1,000 rows, one transaction, results
-  in input order. Set queue, priority and `run_after` once with `.using(...)`.
+  [(args, kwargs), ...])`: at most 1,000 rows per INSERT, one transaction,
+  results in input order. Set queue, priority and `run_after` once with
+  `.using(...)`.
 - Execution is at-least-once. Write tasks to be safe to run twice: guard on
   state already in the database. Do not guard on a flag in memory.
 - The task function runs outside any transaction. Open
@@ -414,6 +415,25 @@ and [earlier security advisory](https://github.com/oxpull/django-ox/security/adv
 - A particular running task cannot be interrupted on demand. Each attempt
   can have a task, queue or backend execution timeout. Every table lives
   on the database your router sends `OxTask` to.
+- Task metadata is provisional and needs migration `0009_metadata`. A task
+  declared with `takes_context=True` reads and changes `context.metadata`,
+  a dict of JSON values. The worker stores it when the attempt ends, and
+  `context.save_metadata()` stores it sooner. `result.metadata` reads it,
+  and `task.using(metadata={...})` sets it at enqueue. Only the running
+  attempt saves. No backend method saves by result id, so never write
+  metadata from a view or from another task. Never call `save_metadata()`
+  inside a `transaction.atomic()` block the task opened: a save that would
+  write raises `RuntimeError` there. In an `async def` task, or on an event
+  loop the task starts, await `context.asave_metadata()`; the sync call
+  raises `SynchronousOnlyOperation`. Let `django_ox.exceptions.TaskLeaseLost`
+  propagate. Keep integers from `-2**63` to `2**64 - 1`, and store a
+  larger id, such as a 128-bit trace id, as a string. Decide completion
+  from `result.status` or `is_finished`, never from progress numbers. A
+  retried attempt starts from the last stored value and can repeat or
+  rewind them. Keep secrets out of metadata. In tests, the framework's stock test backends have no
+  `context.metadata`; use the `django_ox.testing` ones. See
+  [Task metadata](configuration.md#task-metadata) and the
+  [progress recipe](patterns.md#show-progress-for-a-long-task).
 - In tests, use `django_ox.testing.ImmediateBackend` to run once at enqueue,
   or `django_ox.testing.DummyBackend` to record enqueues. Both accept and
   validate `PolicyTask` fields on supported Django versions. Neither

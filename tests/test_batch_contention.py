@@ -63,6 +63,9 @@ class _RivalTakesWhatIsRead:
         self.queryset = queryset
         self.worker = worker
 
+    def defer(self, *fields):
+        return _RivalTakesWhatIsRead(self.queryset.defer(*fields), self.worker)
+
     def __getitem__(self, index):
         rows = list(self.queryset[index])
         self.worker.read.extend(row.pk for row in rows)

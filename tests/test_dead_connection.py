@@ -100,6 +100,7 @@ from .dead_connection_tasks import (
     the_workers_sessions,
     works_offline_through_a_restart,
 )
+from .manual_transaction_tasks import turns_autocommit_off
 from .tasks import STATE, echo, fail_always
 
 REPO = Path(__file__).resolve().parent.parent
@@ -1124,14 +1125,16 @@ def test_inside_a_callers_transaction_the_write_is_not_tried_again(
     assert probes == []
 
 
-def test_with_autocommit_turned_off_by_the_caller_the_write_is_not_tried_again(
+def test_with_autocommit_turned_off_by_the_task_the_write_is_not_tried_again(
     worker, monkeypatch, probes
 ):
     """
-    An inline run_once() on a connection the caller took out of autocommit,
-    with no atomic block: the open transaction is theirs just the same.
-    Inside an atomic block Django turns autocommit off too, so this is the
-    check that also covers the test above.
+    A task that takes its own connection out of autocommit and returns: the
+    open transaction is the task's, so the outcome write that fails on it is
+    neither probed nor tried again, and its error is raised. No attempt
+    starts on a connection a caller took out of autocommit, which run_once()
+    refuses, so this is the one case left for that test. Inside an atomic
+    block Django turns autocommit off too, which the test above covers.
     """
     written = []
 
@@ -1140,13 +1143,14 @@ def test_with_autocommit_turned_off_by_the_caller_the_write_is_not_tried_again(
         raise OperationalError(GONE)
 
     monkeypatch.setattr(Worker, "_write_outcome", raises)
-    echo.enqueue("x")
+    turns_autocommit_off.enqueue()
 
-    transaction.set_autocommit(False)
+    connection.ensure_connection()
+    driver = connection.connection
     try:
-        driver = connection.connection
         with pytest.raises(OperationalError):
             worker.run_once()
+        assert connection.get_autocommit() is False
         assert connection.connection is driver
     finally:
         transaction.rollback()

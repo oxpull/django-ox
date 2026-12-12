@@ -17,6 +17,16 @@ timeout. The first time each task that declares any of the three fields is
 enqueued, the backend logs one WARNING saying so. Test the policy itself
 against a real worker.
 
+Both accept task metadata and hold it to the rules OxBackend does, and both
+return OxTaskResult. DummyBackend stores a task's metadata as enqueued.
+ImmediateBackend gives the task an OxTaskContext whose metadata and save
+methods work, in memory: a save keeps the value, and the end of the attempt
+keeps what the task left if it is valid, else logs task_metadata_unsaved and
+keeps the last value the task saved, or the one it was enqueued with.
+Metadata never decides the outcome there either. Neither has a lease, so
+TaskLeaseLost never happens, and neither refuses a save inside the task's
+own transaction.
+
 Use them in test settings::
 
     TASKS = {"default": {"BACKEND": "django_ox.testing.ImmediateBackend"}}
@@ -36,13 +46,41 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from threading import Lock
+from traceback import format_exception
 from typing import Any
 
-from .compat import DEFAULT_TASK_BACKEND_ALIAS, Task, TaskResult
+from django.core.exceptions import ImproperlyConfigured
+from django.utils import timezone
+from django.utils.crypto import get_random_string
+
+from .compat import (
+    DEFAULT_TASK_BACKEND_ALIAS,
+    Task,
+    TaskError,
+    TaskResult,
+    TaskResultStatus,
+    normalize_json,
+    task_enqueued,
+    task_finished,
+    task_started,
+)
 from .compat import DummyBackend as _StockDummyBackend
 from .compat import ImmediateBackend as _StockImmediateBackend
-from .tasks import PolicyTask, task_policy, validate_policy
+from .metadata import (
+    DEFAULT_MAX_BYTES,
+    EMPTY_TEXT,
+    MAX_BYTES_LIMIT,
+    CleanMetadata,
+    OxTaskResult,
+    bind_context,
+    clean_metadata,
+    copy_normalized,
+    is_too_large,
+    max_bytes_problem,
+)
+from .tasks import PolicyTask, clean_task_metadata, task_policy, validate_policy
 
 __all__ = ["DummyBackend", "ImmediateBackend", "assert_task_count", "run_tasks"]
 
@@ -56,7 +94,9 @@ class _PolicyTolerant:
     """
 
     task_class: type[Task[..., Any]] = PolicyTask
+    supports_metadata = True
     alias: str
+    options: dict[str, Any]
     #: What this backend does with a task instead, for the warning.
     runs = ""
 
@@ -68,6 +108,45 @@ class _PolicyTolerant:
     def validate_task(self, task: Task[..., Any]) -> None:
         super().validate_task(task)  # type: ignore[misc]
         validate_policy(task)
+        if isinstance(task, PolicyTask):
+            # As OxBackend.validate_task: a refused limit is not this check's
+            # to raise, and every enqueue refuses it.
+            option = self.options.get("METADATA_MAX_BYTES", DEFAULT_MAX_BYTES)
+            limit = MAX_BYTES_LIMIT if max_bytes_problem(option) else option
+            clean_task_metadata(task, limit)
+
+    @property
+    def metadata_max_bytes(self) -> int:
+        """OPTIONS['METADATA_MAX_BYTES'], read and refused as OxBackend does."""
+        option = self.options.get("METADATA_MAX_BYTES", DEFAULT_MAX_BYTES)
+        problem = max_bytes_problem(option)
+        if problem is not None:
+            raise ImproperlyConfigured(problem)
+        return int(option)
+
+    def _new_result(self, task: Task[..., Any], args: Any, kwargs: Any) -> Any:
+        """
+        A READY OxTaskResult for one call, as the stock backends build one.
+        Its metadata is the value clean_metadata() built for this call, which
+        nothing else holds, so the result owns it as it is.
+        """
+        result = OxTaskResult(
+            task=task,
+            id=get_random_string(32),
+            status=TaskResultStatus.READY,
+            enqueued_at=None,
+            started_at=None,
+            last_attempted_at=None,
+            finished_at=None,
+            args=args,
+            kwargs=kwargs,
+            backend=self.alias,
+            errors=[],
+            worker_ids=[],
+        )
+        cleaned = clean_task_metadata(task, self.metadata_max_bytes)
+        object.__setattr__(result, "metadata", cleaned.value)
+        return result
 
     def _warn_inert(self, task: Task[..., Any]) -> None:
         declared = {
@@ -101,24 +180,183 @@ class _PolicyTolerant:
         )
 
 
+class _InMemoryMetadata:
+    """
+    ImmediateBackend's link between a task's context and its result: the
+    same checks a worker's save makes, with nothing to write to. A save
+    keeps the value; there is no lease to lose and no transaction to refuse.
+    """
+
+    def __init__(
+        self, backend: ImmediateBackend, task_result: Any, kept: CleanMetadata
+    ) -> None:
+        self.backend = backend
+        self.task_result = task_result
+        #: What the result keeps if the task leaves nothing better: the value
+        #: it was enqueued with, then each value the task saves.
+        self.kept = kept
+        self.closed = False
+        self.context = bind_context(task_result, self)
+
+    def prepare(self, metadata: object) -> CleanMetadata | None:
+        if self.closed:
+            raise RuntimeError(
+                "save_metadata() was called after the attempt its context "
+                "belongs to ended. A context can save only while its own "
+                "attempt runs."
+            )
+        cleaned = clean_metadata(metadata, max_bytes=self.backend.metadata_max_bytes)
+        return None if cleaned.text == self.kept.text else cleaned
+
+    def write(self, cleaned: CleanMetadata) -> None:
+        self.kept = cleaned
+
+    def finish(self) -> None:
+        """
+        Keep what the task left, as a worker's end-of-attempt save would, or
+        log why it cannot and keep the last value that could be kept. The
+        result reads what was kept, and the outcome is the body's either way.
+        """
+        self.closed = True
+        try:
+            self.kept = clean_metadata(
+                self.context.metadata, max_bytes=self.backend.metadata_max_bytes
+            )
+        except Exception as exc:
+            task = self.task_result.task
+            logger.error(
+                "Task %s left metadata the %r backend could not keep (%s); the "
+                "result keeps the last value the task saved, or the one it was "
+                "enqueued with",
+                task.module_path,
+                self.backend.alias,
+                exc,
+                extra={
+                    "event": "task_metadata_unsaved",
+                    "task_path": task.module_path,
+                    "backend": self.backend.alias,
+                    "reason": "too_large" if is_too_large(exc) else "invalid",
+                },
+            )
+        object.__setattr__(
+            self.task_result, "metadata", copy_normalized(self.kept.value)
+        )
+
+
+def _enqueued_with(task_result: Any) -> CleanMetadata:
+    """
+    The metadata a result was enqueued with, cleaned. enqueue() built the
+    result from a cleaned value, so only a result made some other way can
+    hold one the rules refuse, and that reads as empty: as on a worker, it
+    is no reason to fail the task.
+    """
+    try:
+        return clean_metadata(task_result.metadata, max_bytes=MAX_BYTES_LIMIT)
+    except (TypeError, ValueError):
+        return CleanMetadata(value={}, text=EMPTY_TEXT)
+
+
 class ImmediateBackend(_PolicyTolerant, _StockImmediateBackend):
-    """Django's ImmediateBackend, building PolicyTask; runs each task once."""
+    """
+    Django's ImmediateBackend, building PolicyTask; runs each task once.
+
+    Results are OxTaskResult, and a takes_context task gets an
+    OxTaskContext whose metadata saves in memory; see the module docstring.
+    """
 
     runs = "runs each task once, on the caller's thread"
 
     def enqueue(self, task: Task[..., Any], args: Any, kwargs: Any) -> Any:
         self._warn_inert(task)
-        return super().enqueue(task, args, kwargs)
+        self.validate_task(task)
+        task_result = self._new_result(task, args, kwargs)
+        self._execute_task(task_result)
+        return task_result
+
+    def _execute_task(self, task_result: Any) -> None:
+        """
+        The stock ImmediateBackend's execution, with an OxTaskContext for a
+        takes_context task and its metadata kept when the call ends, before
+        task_finished.
+
+        The metadata the task was enqueued with is read first, before any
+        receiver sees the result. A task_enqueued or task_started receiver
+        can change that dict, and what it leaves is the task's to keep or
+        not; it never decides whether the task runs.
+        """
+        task = task_result.task
+        enqueued_with = _enqueued_with(task_result) if task.takes_context else None
+
+        object.__setattr__(task_result, "enqueued_at", timezone.now())
+        task_enqueued.send(type(self), task_result=task_result)
+
+        task_start_time = timezone.now()
+        object.__setattr__(task_result, "status", TaskResultStatus.RUNNING)
+        object.__setattr__(task_result, "started_at", task_start_time)
+        object.__setattr__(task_result, "last_attempted_at", task_start_time)
+        task_result.worker_ids.append(self.worker_id)
+        task_started.send(sender=type(self), task_result=task_result)
+
+        try:
+            if enqueued_with is not None:
+                handle = _InMemoryMetadata(self, task_result, enqueued_with)
+                try:
+                    raw_return_value = task.call(
+                        handle.context, *task_result.args, **task_result.kwargs
+                    )
+                finally:
+                    handle.finish()
+            else:
+                raw_return_value = task.call(*task_result.args, **task_result.kwargs)
+
+            object.__setattr__(
+                task_result, "_return_value", normalize_json(raw_return_value)
+            )
+        except KeyboardInterrupt:
+            # If the user tried to terminate, let them.
+            raise
+        except BaseException as e:
+            object.__setattr__(task_result, "finished_at", timezone.now())
+            exception_type = type(e)
+            task_result.errors.append(
+                TaskError(
+                    exception_class_path=(
+                        f"{exception_type.__module__}.{exception_type.__qualname__}"
+                    ),
+                    traceback="".join(format_exception(e)),
+                )
+            )
+            object.__setattr__(task_result, "status", TaskResultStatus.FAILED)
+            task_finished.send(type(self), task_result=task_result)
+        else:
+            object.__setattr__(task_result, "finished_at", timezone.now())
+            object.__setattr__(task_result, "status", TaskResultStatus.SUCCESSFUL)
+            task_finished.send(type(self), task_result=task_result)
 
 
 class DummyBackend(_PolicyTolerant, _StockDummyBackend):
-    """Django's DummyBackend, building PolicyTask; never runs a task."""
+    """
+    Django's DummyBackend, building PolicyTask; never runs a task. Results
+    are OxTaskResult and carry the task's metadata as enqueued.
+    """
 
     runs = "stores each task without running it"
 
     def enqueue(self, task: Task[..., Any], args: Any, kwargs: Any) -> Any:
         self._warn_inert(task)
-        return super().enqueue(task, args, kwargs)
+        self.validate_task(task)
+        result = self._new_result(task, args, kwargs)
+        store = getattr(self, "_store_result", None)
+        if store is not None:
+            store(result)
+        else:
+            # The backport's DummyBackend stores inline, with no helper.
+            object.__setattr__(result, "enqueued_at", timezone.now())
+            self.results.append(result)
+            task_enqueued.send(type(self), task_result=result)
+        # Copied, as the stock backend copies, so the caller's result and the
+        # stored one do not share state.
+        return deepcopy(result)
 
 
 def run_tasks(
@@ -185,8 +423,14 @@ def run_tasks(
     changed during an attempt by something other than on_commit() and a
     savepoint rollback, so the attempt's own can no longer be told from
     them; TransactionManagementError when a transaction on one of the caller's
-    connections is already broken; ImproperlyConfigured for a backend that
-    is not an OxBackend; TypeError or ValueError for an invalid argument. A
+    connections is already broken, and, before each claim, when the
+    connection to the worker's database is out of autocommit with no atomic
+    block open, or inside an atomic block opened with autocommit off
+    (nothing is claimed; commit or roll back and turn autocommit back on;
+    wrap the call in transaction.atomic() with autocommit on to share a
+    transaction);
+    ImproperlyConfigured for a backend that is not an OxBackend; TypeError
+    or ValueError for an invalid argument. A
     KeyboardInterrupt or SystemExit reaches the caller with nothing
     recorded: raised by a task body, with the attempt's writes rolled back;
     raised by a commit callback the body registered, with the body's writes

@@ -103,7 +103,10 @@ Semantics, all deliberate:
   A callback must be a `@task` on a django-ox backend, and is stored as
   its dotted path: `create()` refuses a callback that carries `using()`
   overrides, because only the path is kept and the overrides would be
-  dropped in silence. Set them on the decorator instead. A callback
+  dropped in silence. Set its queue, priority or backend on the decorator
+  instead, and its metadata there on Django 6.1. A module-level name bound
+  to the copy keeps any override, as in
+  `notify = notify.using(metadata={...})`. A callback
   cannot be a unique task either: two batches finishing with the same
   callback and arguments would share one task, and one batch's callback
   would never run. A stored callback that became unique after

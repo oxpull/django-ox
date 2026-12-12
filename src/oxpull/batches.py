@@ -63,6 +63,7 @@ from __future__ import annotations
 # The gate raises on Django 5.2, before django.tasks is imported below.
 from oxpull import _requires_django_6  # noqa: F401  # isort: skip
 
+import inspect
 import json
 import logging
 import random
@@ -1150,19 +1151,21 @@ def _reject_using_overrides(callback: Task[..., Any], label: str = "Batch") -> N
     Refuse a callback carrying per-call using() overrides.
 
     Only the dotted path is stored, so the reconciler re-imports the
-    module-level Task and enqueues that. A queue, priority or run_after
-    set with using() on the way in would be dropped in silence, and the
-    callback would land on a queue nobody is draining. Reject it on the
-    create() line and say so.
+    module-level Task and enqueues that. A queue, priority, run_after or
+    metadata set with using() on the way in would be dropped in silence,
+    and the callback would land on a queue nobody is draining, or run
+    without the metadata it was given. Reject it on the create() line and
+    say so.
     """
     declared = import_string(callback.module_path)
     if declared == callback:
         return
+    # metadata is a PolicyTask's field; a plain Task has none to compare.
     changed = (
         sorted(
             field
-            for field in ("queue_name", "priority", "run_after", "backend")
-            if getattr(declared, field) != getattr(callback, field)
+            for field in ("queue_name", "priority", "run_after", "backend", "metadata")
+            if getattr(declared, field, None) != getattr(callback, field, None)
         )
         if isinstance(declared, Task)
         else []
@@ -1173,12 +1176,38 @@ def _reject_using_overrides(callback: Task[..., Any], label: str = "Batch") -> N
             "back to itself; callbacks are stored as a dotted path, so the "
             "module-level name must be this Task."
         )
+    advice = "Declare the overrides on the @task decorator instead."
+    if "metadata" in changed and not _decorator_takes_metadata():
+        # Declared on the decorator, metadata would fail at import here. The
+        # module-level name can carry it instead: a using() copy bound to the
+        # name the dotted path imports is the task the reconciler enqueues.
+        name = callback.module_path.rpartition(".")[2]
+        advice = (
+            "Declare the other overrides on the @task decorator instead. "
+            if len(changed) > 1
+            else ""
+        ) + (
+            "On Django 6.0, @task takes no metadata keyword, so declare the "
+            f"metadata on the module-level name instead: {name} = "
+            f"{name}.using(metadata={{...}})."
+        )
     raise ImproperlyConfigured(
         f"{label} callback {callback.module_path!r} carries using() "
         f"override(s) {', '.join(changed)}, which cannot be stored: "
         "only the dotted path is kept, so the callback would be enqueued "
-        "with the module-level defaults. Declare the overrides on the "
-        "@task decorator instead."
+        f"with the module-level defaults. {advice}"
+    )
+
+
+def _decorator_takes_metadata() -> bool:
+    """
+    Whether the framework's @task hands keywords it does not know to the
+    backend's task class, metadata among them: Django 6.1's does, and
+    Django 6.0's takes only its own.
+    """
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in inspect.signature(task).parameters.values()
     )
 
 

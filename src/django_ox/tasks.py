@@ -27,6 +27,17 @@ This surface is provisional. It follows the names and the two-argument
 callback of Django's open new-features proposals #142 and #144, and makes no
 promise of compatibility with whatever Django core eventually ships.
 
+A fourth field, ``metadata``, is not policy: it is the dict the row starts
+with, set per call with ``.using(metadata=...)`` and stored by the INSERT
+that enqueues the task. It is spelled as in the pull request for Django
+ticket 37400, and is provisional on the same terms; django_ox.metadata has
+the rest of the feature.
+
+``task`` is the Tasks framework's own decorator, the same object, typed for
+the class below. To a type checker it returns a PolicyTask, takes the four
+fields above, and hands a ``takes_context`` function an OxTaskContext. The
+framework's stubs describe its own Task, which has none of that.
+
 The class is a frozen, slotted, keyword-only dataclass like Django's own Task,
 and it calls ``Task.__post_init__(self)`` explicitly: a zero-argument
 ``super()`` inside a slotted dataclass subclass fails on Python 3.12 and 3.13,
@@ -36,19 +47,41 @@ does not name.
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import inspect
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import timedelta
-from typing import TYPE_CHECKING, Any, TypeGuard
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    Literal,
+    Protocol,
+    TypeGuard,
+    cast,
+    overload,
+)
 
-from .compat import InvalidTask, Task, TaskResult
+from .compat import InvalidTask, Task, TaskResult, normalize_json
+from .compat import task as _framework_task
+from .metadata import (
+    EMPTY_TEXT,
+    CleanMetadata,
+    OxTaskContext,
+    OxTaskResult,
+    clean_metadata,
+)
 from .timeouts import MAX_SECONDS
 
 __all__ = [
     "MAX_ATTEMPTS_LIMIT",
     "BackoffCallback",
     "PolicyTask",
+    "clean_task_metadata",
+    "task",
+    "task_metadata",
     "validate_policy",
 ]
 
@@ -179,6 +212,60 @@ def task_policy(
     return None, None, None
 
 
+def task_metadata(task: Task[..., Any]) -> object:
+    """
+    The metadata ``task`` carries for the row it enqueues, unvalidated.
+
+    Only a PolicyTask carries any, as only a PolicyTask declares policy: a
+    task rebound onto an OxBackend from another backend keeps its own class,
+    and an attribute of that name on another library's Task subclass is
+    that library's.
+    """
+    if isinstance(task, PolicyTask):
+        return task.metadata
+    return {}
+
+
+def clean_task_metadata(task: Task[..., Any], max_bytes: int) -> CleanMetadata:
+    """
+    ``task``'s metadata through clean_metadata(), or InvalidTask saying why
+    it cannot be stored. Shared by OxBackend and the test backends in
+    django_ox.testing, so each refuses exactly the same values.
+
+    A task that carries none, which is nearly every task, has nothing to
+    clean and is answered at once.
+    """
+    metadata = task_metadata(task)
+    if isinstance(metadata, dict) and not metadata:
+        return CleanMetadata(value={}, text=EMPTY_TEXT)
+    try:
+        return clean_metadata(metadata, max_bytes=max_bytes)
+    except (TypeError, ValueError) as exc:
+        raise InvalidTask(str(exc)) from exc
+
+
+def _own(metadata: object) -> object:
+    """
+    A copy of the dict handed to using(), so that the frozen task it makes
+    does not change when the caller's dict does.
+
+    A valid value can still refuse deepcopy: a mapping proxy nested inside
+    is one, which normalize_json accepts and deepcopy cannot pickle. Such a
+    value is copied by normalize_json, which rebuilds every dict and list as
+    clean_metadata() would. Only a value neither can copy is passed on as it
+    is, and validation refuses it by name before any task holds it.
+    """
+    if not isinstance(metadata, dict):
+        return metadata
+    try:
+        return copy.deepcopy(metadata)
+    except Exception:
+        try:
+            return normalize_json(metadata)
+        except Exception:
+            return metadata
+
+
 def validate_policy(task: Task[..., Any]) -> None:
     """
     Raise InvalidTask naming every invalid policy field of ``task``.
@@ -211,13 +298,233 @@ class PolicyTask[**P, R](_TaskBase[P, R]):
     at import. ``Task.using()`` cannot change them, and although
     ``dataclasses.replace()`` can, only ``max_attempts`` reaches the row: a
     backoff or timeout set that way is not what the worker runs.
+
+    ``metadata`` is the dict a row enqueued from this task starts with. It
+    takes no part in the hash, so a task with metadata hashes like the one
+    it was made from and compares unequal to it. A task that carries
+    metadata is refused when its backend does not set
+    ``supports_metadata``: when it is built, and again by enqueue() and
+    aenqueue(). A call to that backend's own enqueue() is not refused.
     """
 
     max_attempts: int | None = None
     backoff: BackoffCallback | None = None
     timeout: int | None = None
+    metadata: dict[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         validate_policy(self)
         # Explicit, not super(): see the module docstring.
         Task.__post_init__(self)
+        self._refuse_metadata_the_backend_drops()
+
+    def _refuse_metadata_the_backend_drops(self) -> None:
+        """
+        Refuse metadata on a backend that keeps none, which would enqueue
+        the task and drop it without a word. OxBackend and the test backends
+        validate the dict themselves; any other backend is refused here, as
+        validate_task refuses it in the pull request for ticket 37400.
+        """
+        if isinstance(self.metadata, dict) and not self.metadata:
+            return
+        if getattr(self.get_backend(), "supports_metadata", False):
+            return
+        if not isinstance(self.metadata, dict):
+            raise InvalidTask(
+                f"metadata must be a dict. Got {type(self.metadata).__name__}."
+            )
+        raise InvalidTask("Backend does not support metadata.")
+
+    # Typed for the backends that build a PolicyTask: OxBackend, OxpullBackend
+    # and the two in django_ox.testing. A PolicyTask rebound onto another
+    # backend with .using(backend=...) gets that backend's own result.
+    def enqueue(self, *args: P.args, **kwargs: P.kwargs) -> OxTaskResult[P, R]:
+        """
+        Task.enqueue(), refusing metadata on a backend that keeps none.
+
+        The task was held to its backend when it was built, but the alias it
+        names can point at another backend by the time it is enqueued, as it
+        does under override_settings() in a test. The refusal comes before
+        the backend is called, so nothing is stored and no signal is sent.
+        """
+        self._refuse_metadata_the_backend_drops()
+        # Explicit, not super(): see the module docstring.
+        return cast("OxTaskResult[P, R]", Task.enqueue(self, *args, **kwargs))
+
+    async def aenqueue(self, *args: P.args, **kwargs: P.kwargs) -> OxTaskResult[P, R]:
+        """The async variant of enqueue(), with the same refusal."""
+        self._refuse_metadata_the_backend_drops()
+        return cast("OxTaskResult[P, R]", await Task.aenqueue(self, *args, **kwargs))
+
+    if TYPE_CHECKING:
+
+        def get_result(self, result_id: str) -> OxTaskResult[P, R]: ...
+        async def aget_result(self, result_id: str) -> OxTaskResult[P, R]: ...
+
+    def using(
+        self,
+        *,
+        priority: int | None = None,
+        queue_name: str | None = None,
+        run_after: datetime | None = None,
+        backend: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> PolicyTask[P, R]:
+        """
+        Task.using(), and ``metadata``: None keeps the task's, an empty dict
+        clears it, and a dict replaces it whole, never merged. The new task
+        keeps a copy of the dict, so a later change to the caller's does not
+        reach it.
+
+        One replace(), which is all Task.using() itself is: the new task is
+        validated once, with every change applied. Routing it first and
+        replacing the metadata second would hold the old metadata to the
+        new backend's limit on the way.
+        """
+        changes: dict[str, Any] = {
+            name: value
+            for name, value in (
+                ("priority", priority),
+                ("queue_name", queue_name),
+                ("run_after", run_after),
+                ("backend", backend),
+            )
+            if value is not None
+        }
+        if metadata is not None:
+            changes["metadata"] = _own(metadata)
+        return dataclasses.replace(self, **changes)
+
+
+class _TaskDecorator(Protocol):
+    """
+    The framework's ``task`` as OxBackend's task class types it: it builds a
+    PolicyTask, takes the policy fields and ``metadata``, and a
+    ``takes_context`` function is given an OxTaskContext.
+
+    Every call shape the framework's decorator takes is here, as django-stubs
+    types them: the function given directly, by position or as
+    ``function=``, with or without the keywords, and the keywords alone,
+    which return the decorator.
+    """
+
+    @overload
+    def __call__[**P, R](
+        self,
+        function: Callable[Concatenate[OxTaskContext[Any, Any], P], R],
+        *,
+        priority: int = ...,
+        queue_name: str = ...,
+        backend: str = ...,
+        takes_context: Literal[True],
+        max_attempts: int | None = None,
+        backoff: BackoffCallback | None = None,
+        timeout: int | None = None,
+        metadata: dict[str, Any] = ...,
+    ) -> PolicyTask[P, R]: ...
+    @overload
+    def __call__[**P, R](
+        self,
+        function: Callable[P, R],
+        *,
+        priority: int = ...,
+        queue_name: str = ...,
+        backend: str = ...,
+        takes_context: Literal[False] = False,
+        max_attempts: int | None = None,
+        backoff: BackoffCallback | None = None,
+        timeout: int | None = None,
+        metadata: dict[str, Any] = ...,
+    ) -> PolicyTask[P, R]: ...
+    @overload
+    def __call__[**P, R](
+        self,
+        *,
+        priority: int = ...,
+        queue_name: str = ...,
+        backend: str = ...,
+        takes_context: Literal[False] = False,
+        max_attempts: int | None = None,
+        backoff: BackoffCallback | None = None,
+        timeout: int | None = None,
+        metadata: dict[str, Any] = ...,
+    ) -> Callable[[Callable[P, R]], PolicyTask[P, R]]: ...
+    @overload
+    def __call__[**P, R](
+        self,
+        *,
+        priority: int = ...,
+        queue_name: str = ...,
+        backend: str = ...,
+        takes_context: Literal[True],
+        max_attempts: int | None = None,
+        backoff: BackoffCallback | None = None,
+        timeout: int | None = None,
+        metadata: dict[str, Any] = ...,
+    ) -> Callable[
+        [Callable[Concatenate[OxTaskContext[Any, Any], P], R]], PolicyTask[P, R]
+    ]: ...
+
+
+#: The Tasks framework's own ``task`` decorator, the same object at runtime,
+#: typed for the backends that build a PolicyTask. Django 6.0's takes none of
+#: the four PolicyTask keywords, whatever these types say.
+task = cast("_TaskDecorator", _framework_task)
+
+
+if TYPE_CHECKING:
+    # Read by the type checker with the rest of the package and never run:
+    # one task declared through ``task``, held to the types a project's own
+    # code relies on. An ignore below that stops being needed fails the
+    # check as surely as a new error does.
+    from collections.abc import Sequence
+    from typing import assert_type
+
+    from .bulk import enqueue_many
+
+    @task(takes_context=True, max_attempts=3, timeout=60)
+    def _typed_sample(context: OxTaskContext, row_ids: list[int]) -> int:
+        assert_type(context.metadata, dict[str, Any])
+        # The same dict, read through the result the context holds.
+        assert_type(context.task_result.metadata, dict[str, Any])
+        context.task_result.refresh()
+        context.save_metadata()
+        return len(row_ids)
+
+    @task
+    def _typed_plain(name: str) -> str:
+        return name
+
+    def _typed_given(count: int) -> int:
+        return count
+
+    def _typed_given_context(context: OxTaskContext, count: int) -> int:
+        return count + context.attempt
+
+    # The call shapes that take the function itself.
+    assert_type(task(_typed_given, priority=1).enqueue(1).return_value, int)
+    assert_type(task(function=_typed_given).enqueue(2).return_value, int)
+    assert_type(task(_typed_given, takes_context=False).enqueue(3).return_value, int)
+    assert_type(
+        task(_typed_given_context, takes_context=True).enqueue(4).return_value, int
+    )
+
+    async def _typed_use() -> None:
+        traced = _typed_sample.using(metadata={"source": "upload"})
+        assert_type(traced.metadata, dict[str, Any])
+        result = traced.enqueue([1, 2, 3])
+        assert_type(result.metadata, dict[str, Any])
+        assert_type(result.return_value, int)
+        assert_type(_typed_sample.get_result(result.id).metadata, dict[str, Any])
+        assert_type((await traced.aenqueue([4])).metadata, dict[str, Any])
+        assert_type(_typed_plain.enqueue("a").return_value, str)
+        for queued in enqueue_many(traced, [(([5],), {})]):
+            assert_type(queued.metadata, dict[str, Any])
+        # The price of typed metadata there: a list is invariant, so a
+        # list[TaskResult] annotation no longer takes them, and a Sequence does.
+        _taken: Sequence[TaskResult[..., int]] = enqueue_many(traced, [])
+        _refused: list[TaskResult[..., int]] = enqueue_many(traced, [])  # type: ignore[assignment]
+        # The types still refuse what the task does not take.
+        _typed_sample.enqueue("not a list")  # type: ignore[arg-type]
+        _typed_sample.using(metadata=["not a dict"])  # type: ignore[arg-type]
+        _typed_plain.enqueue()  # type: ignore[call-arg]

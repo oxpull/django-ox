@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Any
 
 from django.utils.module_loading import import_string
 
-from .compat import Task, TaskError, TaskResult, TaskResultStatus
+from .compat import Task, TaskError, TaskResultStatus
+from .metadata import OxTaskResult, copy_normalized, stored_metadata
 
 if TYPE_CHECKING:
     from .models import OxTask
@@ -131,16 +132,23 @@ def public_status(db_status: str) -> TaskResultStatus:
 
 def task_result_from_db(
     db_task: OxTask, task: Task[..., Any] | None = None
-) -> TaskResult[..., Any]:
+) -> OxTaskResult[..., Any]:
     """
-    The TaskResult for a row. ``task``, when given, is the Task the caller
-    already holds, which saves re-importing it. Results preserve the task's
-    declared class and policy fields; the row's stored max_attempts is not
-    overlaid.
+    The TaskResult for a row, an OxTaskResult carrying the row's metadata.
+    ``task``, when given, is the Task the caller already holds, which saves
+    re-importing it. Results preserve the task's declared class and policy
+    fields; the row's stored max_attempts is not overlaid.
+
+    Metadata is taken from the instance's loaded values, so an instance
+    built with the column deferred reads as empty instead of sending a
+    query for it. The row holds it in normal form, as the column or
+    clean_metadata() gave it, so the result's own copy is made by
+    copy_normalized(), without normalize_json's walk; enqueue_many() builds
+    one result per row, and every attempt and get_result() builds one.
     """
     if task is None:
         task = task_from_db(db_task)
-    result: TaskResult[..., Any] = TaskResult(
+    result: OxTaskResult[..., Any] = OxTaskResult(
         task=task,
         id=str(db_task.id),
         status=public_status(db_task.status),
@@ -159,6 +167,11 @@ def task_result_from_db(
             for error in db_task.errors
         ],
         worker_ids=list(db_task.worker_ids),
+    )
+    object.__setattr__(
+        result,
+        "metadata",
+        copy_normalized(stored_metadata(db_task.__dict__.get("metadata"))),
     )
     if db_task.status == db_task.Status.SUCCESSFUL:
         object.__setattr__(result, "_return_value", db_task.return_value)

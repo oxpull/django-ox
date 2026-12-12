@@ -8,6 +8,7 @@ from typing import Any, cast
 from django.core.management.base import CommandError, CommandParser
 from django.db import DatabaseError, connections, transaction
 from django.db.models import Exists, F, OuterRef, QuerySet
+from django.db.models.signals import post_delete, pre_delete
 from django.utils import timezone
 
 from django_ox import _contention, stored
@@ -994,9 +995,26 @@ class Command(DatabaseCommand):
                 )
             else:
                 selected.update(finished_at=F("finished_at"))
+            doomed = prunable.filter(pk__in=batch)
+            if not _task_deletes_are_received():
+                # Django's delete loads the rows it deletes, because a
+                # schedule tick may point at one of them, and nothing reads
+                # what it loaded unless a receiver is handed the rows. With
+                # none connected they are loaded without their metadata,
+                # which can be the largest column a row has.
+                doomed = doomed.defer("metadata")
             # Returned from inside the block, and so reaches the caller only
             # once the block has committed.
-            return prunable.filter(pk__in=batch).delete()[0]
+            return doomed.delete()[0]
+
+
+def _task_deletes_are_received() -> bool:
+    """
+    Whether a receiver is connected for a task row's pre_delete or
+    post_delete, for OxTask or for every model, and so is handed each row
+    this command deletes.
+    """
+    return pre_delete.has_listeners(OxTask) or post_delete.has_listeners(OxTask)
 
 
 def _iso(at: datetime | None) -> str | None:

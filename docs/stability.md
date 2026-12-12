@@ -57,6 +57,8 @@ export names this page does not list; those names are not public.
 - **The system check IDs**, including the `django_ox.E0xx` and
   `django_ox.W0xx` identifiers, which you may list in
   `SILENCED_SYSTEM_CHECKS`. The IDs are stable; the messages are not.
+  `django_ox.E012` is provisional, under
+  [task metadata](#provisional-task-metadata) below.
 - **`ox_health`'s exit codes**: 0 when every enabled check passes, 1 when
   a check fails. In file mode, passing means every expected heartbeat file
   is fresh. A value the command itself rejects exits 1 as well, such as
@@ -105,6 +107,11 @@ export names this page does not list; those names are not public.
 
     `django_ox.exceptions.StoredValueUnreadable` is raised by `update_schedule` when a change would leave a stored value django-ox cannot use. Attributes are `alias`, `model`, `pk`, `fields` and `reason`. `model` is `"django_ox.OxSchedule"`; `fields` is a tuple, possibly empty; `reason` is escaped, bounded and one line. The original exception, when available, is `__cause__`; `__notes__` explains recovery. Attributes survive pickling. It is not a `django.db.DatabaseError`. Caller-input and readable validation failures remain `ValidationError`; database failures retain their exceptions. Direct ORM loading is outside this guarantee.
 
+    `django_ox.exceptions.TaskLeaseLost` is provisional, under
+    [task metadata](#provisional-task-metadata) below. `save_metadata()`
+    and `asave_metadata()` raise it when their attempt no longer holds
+    the task's lease.
+
 - **The structured-log contract**: the event names and stable `extra` keys
   documented on the [Monitoring](monitoring.md) page. This includes the
   policy events and keys, even though the declaration API is provisional.
@@ -117,10 +124,15 @@ export names this page does not list; those names are not public.
   while a recovery read is owed, or `null` otherwise; with psycopg2 it
   is always `null`. On `worker_claim_recovery_failed` and
   `worker_claim_recovery_expired`, it is always `"expired"`.
+  The `task_metadata_lease_lost` and `task_metadata_unsaved` events are
+  provisional, under [task metadata](#provisional-task-metadata) below.
 - **The testing helpers** `django_ox.testing.ImmediateBackend`,
   `django_ox.testing.DummyBackend`, `django_ox.testing.run_tasks` and
   `django_ox.testing.assert_task_count`. The backends accept policy
   declarations but do not enforce retries, backoff or timeouts.
+  Both accept task metadata and return `OxTaskResult`, and
+  `ImmediateBackend` keeps a task's saves in memory. That behaviour is
+  provisional with the rest of task metadata.
   `run_tasks()` drains due queued tasks through the configured worker
   class, including retries and backoff. It does not enforce timeouts.
   `run_tasks()` is public and provisional. `assert_task_count()` is
@@ -128,7 +140,8 @@ export names this page does not list; those names are not public.
   (`path`, `queue`, `count`, `backend`, `args`, `kwargs`) and how it
   compares `args` and `kwargs` with the stored values.
 - **The database schema** of `OxTask` and `OxScheduleTick`, evolved only
-  through shipped migrations.
+  through shipped migrations. The `metadata` column of `OxTask`, added
+  by migration `0009_metadata`, is part of it.
 - **`django_ox.__version__`.**
 
 The producer-side API uses the Tasks framework's `@task`, `.enqueue()` and
@@ -143,6 +156,11 @@ public, provisional APIs. This includes the `max_attempts`, `backoff` and
 `timeout` fields accepted through `@task` by `OxBackend`, and their
 representation on `result.task`.
 
+`django_ox.task`, also available as `django_ox.tasks.task`, is public and
+provisional too. At runtime it's the framework's own `task` decorator. Its
+types are django-ox's: it builds a `PolicyTask`, takes the policy keywords
+and `metadata`, and gives a `takes_context` function an `OxTaskContext`.
+
 This surface follows the names and two-argument callback in Django's open
 new-features proposals #142 and #144. It makes no promise of compatibility
 with whatever Django core eventually ships. `timedelta` callback returns
@@ -152,6 +170,31 @@ updates `run_after`, rather than preserving its original value as proposal
 
 See [Configuration](configuration.md#per-task-policy) for validation,
 framework support and precedence.
+
+### Provisional: task metadata
+
+The documented task-metadata surface is provisional:
+
+- `django_ox.OxTaskContext` and `django_ox.OxTaskResult`, also importable
+  from `django_ox.metadata`.
+- `context.metadata`, `context.save_metadata()` and
+  `context.asave_metadata()`.
+- `result.metadata`.
+- `using(metadata=...)` and `@task(metadata=...)`.
+- `OxBackend.supports_metadata`.
+- The `METADATA_MAX_BYTES` option and `django_ox.E012`.
+- `django_ox.exceptions.TaskLeaseLost`.
+- The `task_metadata_lease_lost` and `task_metadata_unsaved` log events.
+
+This surface follows the names in the pull request for Django ticket
+37400 and in django-tasks 0.11. It makes no promise of compatibility with
+whatever Django core eventually ships.
+
+The `metadata` column is part of the `OxTask` schema from migration
+`0009_metadata` and changes only through shipped migrations.
+
+See [Configuration](configuration.md#task-metadata) for the rules and
+framework support.
 
 ### Stable: optional `oxpull` app
 
@@ -223,11 +266,14 @@ model's non-schema helper methods are not part of the contract.
 
 `django_ox.heartbeat` is also an implementation detail, not a public Python API. The documented heartbeat filenames, modification-time meaning, freshness rule and `ox_health` JSON fields are public contracts.
 
-In `django_ox.tasks`, only `PolicyTask` and `BackoffCallback` are public,
-with the provisional status above. `MAX_ATTEMPTS_LIMIT` and
-`validate_policy` are implementation details. In `django_ox.testing`, only
-`ImmediateBackend`, `DummyBackend`, `run_tasks` and `assert_task_count`
-are public. `run_tasks` and `assert_task_count` are provisional.
+In `django_ox.tasks`, only `PolicyTask`, `BackoffCallback` and `task` are
+public, with the provisional status above. `MAX_ATTEMPTS_LIMIT`,
+`validate_policy`, `task_metadata` and `clean_task_metadata` are
+implementation details. In `django_ox.metadata`, only `OxTaskContext` and
+`OxTaskResult` are public, and they are provisional. In
+`django_ox.testing`, only `ImmediateBackend`, `DummyBackend`, `run_tasks`
+and `assert_task_count` are public. `run_tasks` and `assert_task_count`
+are provisional.
 `django_ox._run_tasks` and `Worker._task_body` are private implementation
 details. Timeout implementation classes and methods, including
 `TaskTimeouts.enabled` and `TaskTimeouts.for_attempt()`, are not public.
@@ -405,13 +451,15 @@ which is what `django-ox[backport]` pulls in. Those legs do not run the
 during application startup, before system checks can run. Installing the
 backport does not enable `oxpull` on Django 5.2.
 
-Support for per-task policy declarations differs from support for the
-backend itself:
+Support for per-task policy declarations and for task metadata differs
+from support for the backend itself:
 
 | Declaration | Django 5.2 with django-tasks 0.12+ | Django 6.0 | Django 6.1 |
 | --- | --- | --- | --- |
 | Bare `@task` with django-ox | supported | supported | supported |
 | `@task(max_attempts=..., backoff=..., timeout=...)` with django-ox | supported | not supported | supported |
+| `using(metadata=...)`, `context.metadata`, `result.metadata` with django-ox | supported | supported | supported |
+| `@task(metadata=...)` with django-ox | supported | not supported | supported |
 
 The backport dependency already requires django-tasks 0.12 or later.
 On Django 6.0, policy keyword arguments raise `TypeError` when the module
@@ -422,6 +470,10 @@ to `None`, so backend and queue defaults apply.
 The policy fields are provisional. See the
 [declaration reference](configuration.md#per-task-policy) for validation,
 precedence and typing guidance.
+
+`@task(metadata=...)` relies on the same keyword forwarding, so on Django
+6.0 it raises `TypeError` at import too. The rest of task metadata needs
+no decorator keyword. See [Task metadata](configuration.md#task-metadata).
 
 Django 6.1 changed which databases the system checks run against. A command
 that runs the full checks and does not name a database now checks every alias

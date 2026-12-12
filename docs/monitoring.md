@@ -669,7 +669,8 @@ The `django_ox` worker logs through the standard library logger named
 `django_ox`. The `oxpull` worker uses `oxpull`; batch and workflow operations
 also use `oxpull.batches` and `oxpull.workflows`. No logging dependency, no
 imposed format. Configure handlers and formatters in `LOGGING` as usual.
-The `django_ox.testing` backends also emit `task_policy_inert`. The
+The `django_ox.testing` backends also emit `task_policy_inert`, and
+`ImmediateBackend` emits `task_metadata_unsaved`. The
 `run_tasks()` helper emits worker events, `run_tasks_timeout_inert` and
 `run_tasks_callback_failed` as described below.
 
@@ -742,7 +743,9 @@ A stopped reconciler sweep is not a completed sweep. Check `visited_count`, `unv
 | `run_tasks_callback_failed` | ERROR | An emulated commit callback fails without becoming the attempt's recorded error. Applies to robust callbacks and non-robust body callbacks after the body has already failed. Includes callbacks that return with rollback marked. Logged with traceback and `event`, `task_id`, `task_path`, `queue`, `attempt` and `worker_id`. |
 | `task_reclaimed` | WARNING | The reaper took a task back from a worker that stopped refreshing its lock. One record per task. A pass whose stuck set changed while it ran (a lease renewed, or one more lease expired) instead emits a single record carrying `count` and no `task_id`, because it cannot say which tasks the reclaim covered. |
 | `task_lease_lost` | WARNING | A worker finished an attempt whose lease had already been reclaimed, so its write was dropped and no result was signalled. |
-| `task_outcome_reconnected` | WARNING | After a connection-level failure while recording an attempt's outcome, a new connection either recorded it or confirmed that the first write had already committed. Carries `outcome`, `already_written` and `duration_ms`; the usual outcome log follows. Recovery retries outcome persistence at most once, never the task body. Does not cover the watchdog's stuck-attempt records. |
+| `task_metadata_lease_lost` | WARNING | `save_metadata()` or `asave_metadata()` found that its attempt no longer holds the lease. The save stored nothing and raised `TaskLeaseLost`, and the attempt's outcome won't be recorded either. Logged once per attempt, at the first refused save. Provisional. |
+| `task_metadata_unsaved` | ERROR | The save of the metadata a task left when its attempt ended was refused or raised. `reason` is `invalid`, `too_large` or `write_failed`. For the first two nothing was sent, and the row keeps the last value stored. For `write_failed` the UPDATE raised, the row may or may not hold the value, and the record includes a traceback. The outcome is written next. `django_ox.testing.ImmediateBackend` logs it too, with `event`, `task_path`, `backend` and `reason` only. Provisional. |
+| `task_outcome_reconnected` | WARNING | After a connection-level failure while recording an attempt's outcome, a new connection either recorded it or confirmed that the first write had already committed. Carries `outcome`, `already_written` and `duration_ms`; the usual outcome log follows. Recovery retries outcome persistence at most once, never the task body. The save of the metadata an attempt left can be the statement that finds the connection lost. Then the event is logged with `already_written` false, once that save and the outcome have both landed on the new connection. Does not cover the watchdog's stuck-attempt records. |
 | `task_outcome_unrecorded` | ERROR | After a connection-level failure while recording an attempt's outcome, recovery on a new connection also failed. Carries `dropped_status` and `duration_ms`, with a traceback of the second failure. The outcome is unconfirmed, not necessarily absent: the first write may have committed, or another recovery path may already have fenced this attempt. If the row still awaits recovery, the reaper handles it after lease expiry. Even a brief outage spanning both write attempts can cause this event; the worker adds no backoff before the single retry. Does not cover the watchdog's stuck-attempt records. |
 | `lease_renew_failed` | WARNING | A lease renewal statement failed. Outside Django's PostgreSQL pool, this also covers connection failures during renewal. The thread continues. The next tick is due within one renewal interval and starts immediately after an overrun. |
 | `lease_renew_degraded` | WARNING | On a pooled PostgreSQL database, renewal left its private connection path. The worker renewed through the pool or failed to renew through either path. `fallback` is `succeeded` or `failed`. Logged once on entering degraded renewal, not on every degraded tick. Alert on this event; `lease_renew_missed` can arrive after live work has already been reclaimed. |
@@ -858,13 +861,14 @@ A failed connect while recording a stuck attempt logs
 | `grace_s` | `task_stuck`, `timeouts_backstop_only` | `TASK_TIMEOUT_GRACE`, in seconds. |
 | `reason` | `timeouts_backstop_only` | Why the backstop is the whole enforcement: `interpreter` or `tracing_tool`. |
 | `reason` | `task_failed` | Why the task reached FAILED: `attempts_exhausted` or `backoff_declined`. |
+| `reason` | `task_metadata_unsaved` | Why the metadata wasn't stored: `invalid` for a refused value, `too_large` for one over `METADATA_MAX_BYTES`, `write_failed` when the UPDATE raised. |
 | `reason` | `worker_claim_released` | Why the unconfirmed claim was released: `claim_outcome_unknown`. |
 | `tracer` | `timeouts_backstop_only` with `reason=tracing_tool` | How the worker's threads are being watched: `sys.settrace` when a trace function is installed, which does not say which tool installed it, or `sys.monitoring (NAME)` for a registered tool, which names itself. |
 | `exception` | `task_retrying`, `task_failed`, `task_policy_error` | Exception class name of the task failure, not a callback failure. |
 | `retry_in_s` | `task_retrying` | Retry delay in seconds, as a float. |
 | `policy` | `task_policy_error` | The policy field that failed; currently `backoff`. |
 | `error` | `task_policy_error` | What the callback did: raised, returned an awaitable, or returned an invalid value. A raised exception includes its traceback. |
-| `backend` | `task_policy_inert`; also `run_tasks_timeout_inert` | Test-backend alias. On `run_tasks_timeout_inert`, this is the TASKS alias passed to `run_tasks()`. |
+| `backend` | `task_policy_inert`; also `run_tasks_timeout_inert`, and `task_metadata_unsaved` from `django_ox.testing.ImmediateBackend` | Test-backend alias. On `run_tasks_timeout_inert`, this is the TASKS alias passed to `run_tasks()`. |
 | `declared` | `task_policy_inert` | Sorted list of explicitly declared policy field names. |
 | `status` | `task_reclaimed` | Status after reclaim: `READY` (requeued) or `LOST` (out of attempts). |
 | `count` | `task_reclaimed` without `task_id` | How many tasks that pass reclaimed. Present only on the batch record described above. |
@@ -934,6 +938,14 @@ dropped when it finally finished, because the row no longer belonged to it.
 Treat a steady trickle as a signal that `LOCK_TIMEOUT` is short relative to
 how long your workers stall, rather than as noise; the
 [Production](production.md#tuning-lock_timeout) page covers the tuning.
+
+`task_metadata_unsaved` reports a save of the metadata an attempt left
+that was refused or raised. It says nothing about the attempt's outcome, which the
+worker writes next, as the task body earned it. For `invalid` and
+`too_large`, fix what the task leaves in `context.metadata`. For
+`write_failed`, read the traceback, then the row: a write that raised may
+still have landed. Both `task_metadata_*` events are provisional, with
+[task metadata](configuration.md#task-metadata).
 
 `throughput()` and `failure_rate()` count SUCCESSFUL and FAILED rows only. A
 LOST task is not an outcome, so it is in neither number; read the `lost`
@@ -1144,11 +1156,11 @@ When `django.contrib.admin` is installed, django-ox registers the task
 table with it. Nothing is added to a project without the admin. The
 change list shows id, task path, queue, status, attempts, and the enqueue
 and finish times, filters on status and queue, and searches by id and
-path. The detail page is read-only and lays out every attempt's
-traceback. The two actions, **Retry selected tasks** and **Discard
-selected tasks**, call `retry_many` and `discard_many` on the selection and
-report how many moved and how many were skipped for being in a state the
-action does not accept.
+path. The detail page is read-only. It shows the task's metadata and lays
+out every attempt's traceback. The two actions, **Retry selected tasks**
+and **Discard selected tasks**, call `retry_many` and `discard_many` on the
+selection and report how many moved and how many were skipped for being in
+a state the action does not accept.
 
 The admin does not add, edit or delete rows. A hand-edited status would
 bypass the lease, and a delete could take a row from under a running

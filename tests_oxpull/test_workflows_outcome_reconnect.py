@@ -795,26 +795,24 @@ def test_an_interface_error_in_the_release_after_the_commit_is_logged(caplog):
 
 
 @needs_a_server
-@pytest.mark.parametrize("caller", ["atomic", "autocommit-off"])
-def test_inside_a_callers_transaction_a_lost_connection_reaches_the_caller(
-    caller, caplog
-):
+def test_inside_a_callers_transaction_a_lost_connection_reaches_the_caller(caplog):
     """
-    A caller's transaction is theirs, whatever ended it: the error reaches them,
-    and nothing writes a second time.
+    A caller's atomic block is theirs, whatever ended it: the error reaches
+    them, and nothing writes a second time. A connection the caller took out
+    of autocommit is refused before the attempt starts, in
+    test_workflows_manual_transaction.py.
     """
     logs(caplog)
-    _, parent, _child = a_chain(f"caller-lost-{caller}")
+    _, parent, _child = a_chain("caller-lost-atomic")
     worker = hooked_worker()
     claimed = worker.claim_one()
     PLAN["before"] = 1
-    with outcome_hooks() as writes, pytest.raises((OperationalError, InterfaceError)):
-        if caller == "atomic":
-            with transaction.atomic():
-                worker.execute(claimed, inline=True)
-        else:
-            connection.set_autocommit(False)
-            worker.execute(claimed, inline=True)
+    with (
+        outcome_hooks() as writes,
+        pytest.raises((OperationalError, InterfaceError)),
+        transaction.atomic(),
+    ):
+        worker.execute(claimed, inline=True)
     forget_the_connection()
     assert SEEN.get("before"), "the session was never ended"
     assert len(writes) <= 1

@@ -69,12 +69,14 @@ transport errors and HTTP 5xx responses, and stops retries for other errors
 by returning `None`. It receives the original exception and a failed-attempt
 snapshot whose `attempts` includes the current claim.
 
-On Django 6.1 with django-stubs 6.1.1, mypy reports `call-overload` for
+On Django 6.1 with django-stubs 6.1.2, mypy reports `call-overload` for
 these policy keywords and also `untyped-decorator` under strict checking.
 A declaration-scoped `# type: ignore[call-overload]`, or
 `# type: ignore[call-overload, untyped-decorator]` under strict checking,
 suppresses those diagnostics; the task's static type becomes `Any`.
 The Django 5.2 backport supports the declaration without a suppression.
+Importing `task` from `django_ox` needs no suppression on either, and the
+task keeps its types.
 On Django 6.0, use bare `@task` and backend-level policy options.
 
 Callbacks must be fast, synchronous and side-effect-free. They are not
@@ -156,6 +158,138 @@ reporting also reads as `FAILED`; [the reaper](production.md#the-reaper)
 explains what that record contains. Return values are stored as JSON, so
 return a URL or an id.
 
+## Show progress for a long task
+
+This recipe shows a progress bar for a long task. The task saves a count
+in its metadata, a view returns it, and the page polls the view. Task
+metadata is provisional and needs migration `0009_metadata`. The full
+rules are under [Task metadata](configuration.md#task-metadata).
+
+```python
+# myapp/tasks.py
+import time
+
+from django.tasks import task  # On Django 5.2: from django_tasks import task
+
+
+def handle_row(row_id):
+    """Your work for one row. Make it safe to run twice."""
+
+
+def run_rows(context, row_ids, done):
+    """Handle row_ids[done:], saving the count at most once a second."""
+    progress = context.metadata
+    progress.update(total=len(row_ids), done=done)
+    context.save_metadata()
+    saved_at = time.monotonic()
+    for row_id in row_ids[done:]:
+        handle_row(row_id)
+        progress["done"] += 1
+        if time.monotonic() - saved_at >= 1:
+            context.save_metadata()
+            saved_at = time.monotonic()
+
+
+@task(takes_context=True)
+def import_rows(context, row_ids):
+    # Resume: a retry carries on after the last stored count.
+    run_rows(context, row_ids, done=context.metadata.get("done", 0))
+
+
+@task(takes_context=True)
+def rebuild_rows(context, row_ids):
+    # Reset: a retry starts at zero, and the bar drops back with it.
+    run_rows(context, row_ids, done=0)
+```
+
+`run_rows` saves once before the first row, then at most once a second.
+It makes no last save. The worker stores the dict when the attempt ends,
+whether the task returned or raised.
+
+The view reads the task id from the session. An id taken from the URL
+would show a task's metadata to anyone who has that id.
+
+```python
+# myapp/views.py
+from django.http import Http404, JsonResponse
+from django.tasks.exceptions import TaskResultDoesNotExist
+from django.views.decorators.http import require_POST
+
+from myapp.tasks import import_rows
+
+
+@require_POST
+def start_import(request):
+    row_ids = [int(row_id) for row_id in request.POST.getlist("row_id")]
+    result = import_rows.enqueue(row_ids)
+    request.session["import_task_id"] = result.id
+    return JsonResponse({"queued": True}, status=202)
+
+
+def import_progress(request):
+    try:
+        result = import_rows.get_result(request.session["import_task_id"])
+    except (KeyError, TaskResultDoesNotExist):
+        raise Http404("No import to report on.") from None
+    return JsonResponse(
+        {
+            "status": result.status,
+            "is_finished": result.is_finished,
+            "metadata": result.metadata,
+        }
+    )
+```
+
+On Django 5.2, import `TaskResultDoesNotExist` from
+`django_tasks.exceptions`. `get_result()` raises it once `ox_prune` has
+deleted the row. Route `import_progress` at `/imports/progress/` and poll
+it:
+
+```javascript
+const line = document.querySelector("#import-progress");
+
+async function poll() {
+  const response = await fetch("/imports/progress/");
+  if (!response.ok) return;
+  const { status, is_finished, metadata } = await response.json();
+  line.textContent = is_finished
+    ? status
+    : `${metadata.done ?? 0} of ${metadata.total ?? "?"}`;
+  if (!is_finished) setTimeout(poll, 1500);
+}
+
+poll();
+```
+
+The script writes with `textContent`, so the browser never parses
+metadata as HTML. It stops polling when `is_finished` is true, or when the
+view answers with an error such as the 404 above.
+
+Hold the recipe to these rules:
+
+- **Execution is at-least-once.** A retried or reclaimed attempt starts
+  from the last stored metadata and runs rows again. `import_rows` resumes
+  after the stored count, so its bar stalls and then carries on.
+  `rebuild_rows` starts over, so its bar drops to zero. A task that keeps
+  the stored count and restarts at the first row counts rows twice.
+- **Only an explicit save survives a worker's death.** The worker stores
+  the dict when an attempt ends. A killed worker never reaches that write,
+  so the row keeps the last `save_metadata()`.
+- **Each save is one write to the primary.** It's one UPDATE that
+  rewrites the whole value. Save on a timer, as `run_rows` does, and
+  keep the dict small.
+- **`status` decides completion.** Never read `done == total` as finished.
+  A task that fails after its last row shows a full bar and hasn't
+  succeeded.
+- **Don't save inside a transaction the task opened.** A save of a
+  changed value raises `RuntimeError` there. Save after the `atomic()`
+  block.
+- **Let `TaskLeaseLost` propagate.** A save raises it when the attempt has
+  lost its lease. Nothing that attempt records after that is kept, and the
+  task may be running elsewhere.
+- **Metadata is as visible as the task's arguments.** It sits in the task
+  table, the admin shows it, and this view returns it. Keep secrets out.
+
 ## Defer work to a specific time
 
 Use `.using(run_after=...)`. It returns a copy of the task with that setting
@@ -176,8 +310,8 @@ the task.
 
 A loop of `enqueue()` calls is one `INSERT` per task. For a few dozen that is
 fine; for a mailing run or a nightly fan-out it is the slow part of the
-request. `django_ox.bulk.enqueue_many()` writes them in one statement per
-thousand rows.
+request. `django_ox.bulk.enqueue_many()` writes them up to a thousand
+rows per statement.
 
 ```python
 from django_ox.bulk import enqueue_many
@@ -203,11 +337,18 @@ results = enqueue_many(
 The task and every argument are checked before the first row is written: a
 queue the backend does not accept, a task bound to another backend, or an
 argument that will not serialise to JSON raises with nothing inserted. The
-rows go in one `INSERT` per 1,000 (SQLite caps the variables a statement can
-bind) inside one transaction, so a call of 5,000 commits all 5,000 or none,
-and inside a `transaction.atomic()` opened on the database that holds
-`OxTask` it commits or rolls back with the rest of the work you write there,
-as `enqueue()` does.
+rows go in at most 1,000 per `INSERT`, inside one transaction, so a call of
+5,000 commits all 5,000 or none. Inside a `transaction.atomic()` opened on
+the database that holds `OxTask`, the call commits or rolls back with your
+other writes, as `enqueue()` does. On Django 5.2 with SQLite, Django limits
+a statement to 999 bound variables. An `INSERT` then carries 41 rows, and
+1,000 rows take 25 statements.
+
+Every row carries the task's [metadata](configuration.md#task-metadata),
+and every result holds its own copy. Large metadata means fewer rows per
+`INSERT`, so that a statement stays inside MySQL's default packet limit.
+With 65,536 bytes of metadata, the default limit, an `INSERT` carries 63
+rows. Past about 2 MiB of metadata it carries one.
 
 This is a bulk insert and nothing more. To group tasks, read their
 progress as one number and fire a callback when the last one settles,
@@ -334,11 +475,32 @@ a `task_policy_inert` warning on the first enqueue of each task path that
 explicitly declares policy. This is not a system-check warning.
 
 Use these paths instead of the framework's stock test backends when tasks
-declare policy. On fresh import, the stock backends reject the extra task
+declare policy or use metadata. Under the stock backends a task that reads
+`context.metadata` fails with `AttributeError`, and `using(metadata=...)`
+is refused. On fresh import, the stock backends reject the extra task
 fields. A task built under `OxBackend` before `override_settings` switches
 to stock Immediate can instead retain policy fields that the backend
-silently ignores. These test backends do not make policy declarations work
-on Django 6.0, whose decorator rejects the keyword arguments.
+silently ignores. A task built that way with metadata is refused at
+enqueue instead, with `InvalidTask` (`Backend does not support metadata.`),
+before the stock backend stores or runs anything. These test backends do
+not make policy declarations work on Django 6.0, whose decorator rejects
+the keyword arguments.
+
+Both backends accept [task metadata](configuration.md#task-metadata),
+check it as `OxBackend` does and return `OxTaskResult`. `DummyBackend`
+keeps the metadata a task was enqueued with. `ImmediateBackend` gives a
+`takes_context` task a working `context.metadata`, `save_metadata()` and
+`asave_metadata()`, held in memory. Its result carries what the task left,
+whether the task returned or raised. Metadata a task leaves invalid or too
+large is logged as `task_metadata_unsaved`. The result then keeps the last
+value the task saved, or the one it was enqueued with.
+
+They differ from `OxBackend` and its worker:
+
+- Neither has a lease, so `TaskLeaseLost` is never raised.
+- A save inside the task's own `atomic()` block is accepted.
+- Neither reports `django_ox.E012`. An invalid `METADATA_MAX_BYTES` still
+  raises `ImproperlyConfigured` at enqueue.
 
 Keep `OxBackend` for tests that exercise claiming, retries and backoff.
 Use [`run_tasks()`](#run-queued-tasks-in-tests) to drain due tasks in test code.
@@ -360,9 +522,11 @@ Each attempt uses the configured worker's claim and execution methods on the cal
 
 The return value is a list of framework `TaskResult` objects in attempt order. Each object captures that attempt's recorded state. Retries produce separate results. Failures are recorded without raising by default. With `raise_failures=True`, the same exception is raised after recording and attempt callbacks, including for retryable failures. Later tasks are left unclaimed. A retried attempt's result is `READY` (a retry is pending), and reading its `return_value` raises, following the framework's rule for unfinished results.
 
+[Task metadata](configuration.md#task-metadata) runs through the worker's own code. `context.metadata`, both save methods, the lease check and the refusal inside the task's own transaction behave as on a worker. Each returned result is an `OxTaskResult` with the metadata its attempt stored.
+
 By default, it claims until no task is claimable. `max_tasks=N` limits attempts, including retries, and returns quietly when the limit is reached. Zero makes no claim. Use a nonnegative integer, excluding booleans. It runs at most 1,000 attempts without an explicit limit. It raises `RuntimeError` if due `READY` work remains then, even if that work is gated, rate-limited or concurrency-limited. Attempt limits do not bound elapsed time.
 
-Call it from synchronous test code. Django's own async `TestCase` methods can use `sync_to_async`. Outside an atomic block on the worker's database, `run_tasks()` raises `RuntimeError` before claiming anything if another thread's connection holds a `TestCase` transaction on the same database alias. This guards against draining with tasks hidden in another thread's test transaction or committed outside it, where they can outlive the test. For event loops not wrapped by `async_to_sync`, including pytest-asyncio and anyio, use `TransactionTestCase` or `django_db(transaction=True)` instead of a `TestCase` transaction. Transactions on other database aliases do not trigger this check. Do not call it from tasks, their callbacks or signal receivers. Nested drains are refused. Broken caller transactions are refused before any claim.
+Call it from synchronous test code. Django's own async `TestCase` methods can use `sync_to_async`. Outside an atomic block on the worker's database, `run_tasks()` raises `RuntimeError` before claiming anything if another thread's connection holds a `TestCase` transaction on the same database alias. This guards against draining with tasks hidden in another thread's test transaction or committed outside it, where they can outlive the test. For event loops not wrapped by `async_to_sync`, including pytest-asyncio and anyio, use `TransactionTestCase` or `django_db(transaction=True)` instead of a `TestCase` transaction. Transactions on other database aliases do not trigger this check. Do not call it from tasks, their callbacks or signal receivers. Nested drains are refused. Broken caller transactions are refused before any claim. So is the worker's database connection out of autocommit with no atomic block open, before every claim, with `TransactionManagementError`. An `atomic()` block opened there while autocommit was off is refused the same way. So is a `TestCase` when the worker's database has `"AUTOCOMMIT": False`. Other databases aren't checked.
 
 ### Enqueue, roll back and advance time
 
@@ -447,6 +611,9 @@ Inside a `TestCase` transaction:
 - `select_for_update()` can succeed without a task-owned atomic block, hiding a production error on databases that require one. Test task transaction boundaries with `TransactionTestCase`.
 - Body callbacks wait until the body finishes, even if a task-owned block exits earlier. In autocommit, a callback registered outside an atomic block runs immediately. Code reading state set by its own callback can behave differently.
 - Other connections cannot see the test's uncommitted rows. Callback timing and cross-database order differ from production.
+- A metadata save runs in a savepoint of the test's transaction, so no other connection sees the saved value.
+- A metadata save from a thread the task started raises `RuntimeError`. So does `asave_metadata()` awaited on an event loop the task started, which writes on asgiref's shared thread. That thread's connection can't see the uncommitted claim. On a worker the same save is stored, on that thread's own connection.
+- If the body's savepoint or a commit callback's is rolled back, a metadata save made inside it is rolled back too. So is one inside a savepoint the task opens with `transaction.savepoint_create()` and rolls back. `run_tasks()` stores the dict again when the attempt ends, so the returned result and the row agree.
 - A later caller rollback removes database writes, but cannot undo external callback effects such as sent mail. A worker would wait for the enqueue to commit before claiming it.
 
 Use a real worker to test timeout enforcement and worker infrastructure. `run_tasks()` runs no poll loop, thread pool, lease renewal, timeout watchdog, reaper, schedule dispatcher or process recycling. It does not dispatch reconcilers. Enqueue scheduled tasks and reconcilers explicitly if the test needs their work.

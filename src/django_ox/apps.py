@@ -15,3 +15,13 @@ class DjangoOxConfig(AppConfig):
         from .compat import import_tasks_framework
 
         import_tasks_framework()
+
+        # A way back past 0008_waiting is refused before `migrate` unapplies
+        # anything, not after the later migrations are already undone.
+        from django.db.models.signals import pre_migrate
+
+        from ._migrate_guard import DISPATCH_UID, refuse_the_way_back_while_waiting
+
+        pre_migrate.connect(
+            refuse_the_way_back_while_waiting, sender=self, dispatch_uid=DISPATCH_UID
+        )

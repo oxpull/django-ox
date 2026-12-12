@@ -5,6 +5,224 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**One migration ships with this release.** `0009_metadata` adds one column
+to the task table: `metadata`, nullable JSON with no default and no index.
+It's a single `ALTER TABLE ... ADD COLUMN` on every database.
+
+- PostgreSQL takes an `ACCESS EXCLUSIVE` lock for the statement and
+  rewrites nothing. It changes the catalog alone, so its time doesn't grow
+  with the table. On PostgreSQL 16 with 200,000 rows it took 1 to 16
+  milliseconds.
+- MySQL 8.4.11 chose `ALGORITHM=INSTANT` on DYNAMIC, COMPACT and REDUNDANT
+  tables, with 131,072 rows in the DYNAMIC one. `INSTANT` changes only the
+  table's metadata, so its time doesn't grow with the table either. A
+  `ROW_FORMAT=COMPRESSED` table can't take `INSTANT`, so MySQL rebuilds it,
+  in time that grows with the table.
+- SQLite adds the column without rebuilding the table. SQLite 3.37 and
+  later check the column's JSON constraint against every row, so the
+  statement's time grows with the table. On SQLite 3.54, 200,000 rows of
+  1 KB took 0.2 to 0.3 seconds.
+
+On PostgreSQL and MySQL the statement waits for every open transaction
+that has touched the task table. Enqueues, claims and lease renewals then
+wait behind it. Give the migration a lock timeout and run it again if it
+times out. On PostgreSQL:
+
+```
+PGOPTIONS="-c lock_timeout=5s" python manage.py migrate django_ox
+```
+
+libpq ignores `PGOPTIONS` when the connection sets `options` itself. If
+the database's `OPTIONS` in `DATABASES` has an `options` key, add
+`-c lock_timeout=5s` to that value for the migrating command instead.
+
+On MySQL, add `lock_wait_timeout` to the `SET` in the migrating
+connection's `init_command`, as in
+`"init_command": "SET sql_mode='STRICT_TRANS_TABLES', lock_wait_timeout=5"`.
+Its default is a year.
+
+**Upgrading:** run `migrate` before any process runs this release. This
+release names the new column when it enqueues a task and when it reads
+one. Against an unmigrated table the database refuses those statements. A
+process still on 1.10.0 keeps working against the migrated table. Its rows
+have no metadata, and its writes never name the column. So migrate first,
+then roll workers and web processes in any order. Use task metadata only
+after every process runs this release. "Rolling out task metadata" in
+`docs/production.md` has the mixed-fleet table. Code that calls
+`run_once()`, `run_tasks()` or `execute()` with autocommit off on the
+worker's database now gets `TransactionManagementError`. The first item
+under Changed has the fix, and `ox_worker`'s own attempts are never
+refused.
+
+Restart workers straight after `migrate` if their PostgreSQL connections
+use prepared statements and are kept between claims. That's
+`server_side_binding` with a `prepare_threshold`, plus a `CONN_MAX_AGE`
+other than 0 or Django's connection pool (`OPTIONS["pool"]`). A worker
+that stays up fails its claims with
+`cached plan must not change result type` until each such connection is
+replaced. Unapplying `0009_metadata` has the same effect. Django's default
+settings use no prepared statements.
+
+On Django 5.2 with SQLite, `enqueue_many()` sends 25 `INSERT` statements
+per 1,000 rows where 1.10.0 sent 24. Each row binds one more variable.
+
+**Rolling back** to 1.10.0 is a code rollback. Leave `0009_metadata`
+applied, because 1.10.0 runs against the migrated table. `migrate
+django_ox 0008` drops the column and every task's metadata.
+
+To go back to 1.2, run `migrate django_ox 0007` with this release
+installed, before any code rollback. It unapplies `0009_metadata`, then
+`0008_waiting`. While a task is WAITING the command is refused before it
+unapplies anything, so the column and every task's metadata stay. Under
+1.10.0 the same command unapplies `0008_waiting` alone, and the next
+`migrate` on this release stops with `InconsistentMigrationHistory`. To recover,
+record `0008_waiting` as applied again on the database that holds
+django-ox's tables, which changes no table. Then run `migrate` there, with
+`--database` if it isn't `default`:
+
+```
+python manage.py shell -c "from django.db import connections, router; from django.db.migrations.recorder import MigrationRecorder; from django_ox.models import OxTask; MigrationRecorder(connections[router.db_for_write(OxTask)]).record_applied('django_ox', '0008_waiting')"
+```
+
+### Added
+
+- Task metadata, a dict of JSON values stored on a task's row.
+  `task.using(metadata={...})` sets it at enqueue. A task declared with
+  `takes_context=True` reads and changes `context.metadata`. The worker
+  stores it when the attempt ends, on success and on failure.
+  `context.save_metadata()` and `await context.asave_metadata()` store it
+  sooner. `result.metadata` reads it from any result, and `refresh()`
+  reads it again. `django_ox.bulk.enqueue_many()` gives every row the same
+  metadata, and puts fewer rows in each `INSERT` when the value is large.
+  Every result is now a `django_ox.OxTaskResult` and
+  every context a `django_ox.OxTaskContext`. Both subclass the
+  framework's own classes. The surface is provisional. It follows the
+  names in the pull request for Django ticket 37400 and in django-tasks
+  0.11. It makes no promise of compatibility with whatever Django core
+  eventually ships. "Task metadata" in `docs/configuration.md` has the
+  rules, and `docs/patterns.md` has a progress-bar recipe.
+- Only the attempt that holds a task's lease writes its metadata after
+  enqueue. A save from an attempt that lost its lease stores nothing and
+  raises the new `django_ox.exceptions.TaskLeaseLost`. The first one logs
+  `task_metadata_lease_lost`. Inside a transaction the task opened, a save
+  that would write raises `RuntimeError`. On an `async def` task's event
+  loop, or on one the task started, `save_metadata()` raises
+  `SynchronousOnlyOperation`; await `asave_metadata()` there. No backend
+  method saves by result id. The worker's save at the end of an attempt is
+  the attempt's last. Once it begins, a save the context is asked for
+  raises `RuntimeError` and sends nothing. The worker's last save never
+  changes the outcome. A value it can't store is logged as
+  `task_metadata_unsaved` at ERROR, and the outcome is written next, as
+  the task body earned it. An explicit save that raises is the task's own
+  exception.
+- A metadata value is a dict with string keys at every depth. Its floats
+  are finite, its integers run from `-2**63` to `2**64 - 1`, and its text
+  holds no NUL character or lone surrogate. It nests at most 32 deep. Its
+  compact JSON takes at most `OPTIONS["METADATA_MAX_BYTES"]` bytes, 65536
+  by default, and the new check `django_ox.E012` reports an invalid limit.
+  An attempt that doesn't change metadata sends as many statements as in
+  1.10.0. Each claim fetches the new column once, with the row it claims.
+  "What a save costs" in `docs/production.md` names the reads that
+  changed.
+- `django_ox.task`, the framework's own `task` decorator with types for
+  django-ox. A type checker accepts `metadata` and the policy keywords
+  without an ignore, in every call shape the framework's decorator takes.
+  It gives a `takes_context` function an `OxTaskContext`, whose
+  `task_result` is an `OxTaskResult`, and gets an `OxTaskResult` from
+  `enqueue()`. `enqueue_many()` of such a task is typed as returning a
+  list of `OxTaskResult`. It's provisional.
+- `django_ox.testing.ImmediateBackend` and `DummyBackend` accept task
+  metadata and return `OxTaskResult`, and `run_tasks()` stores metadata as
+  a worker does. `task.enqueue()` and `aenqueue()` refuse a task that
+  carries metadata when its backend keeps none, as the framework's own test
+  backends don't. The refusal is `InvalidTask`, when the task is built and
+  again when it's enqueued. A call to that backend's own `enqueue()` isn't
+  refused. The admin's task page shows metadata read-only. On Django 6.1,
+  and on 5.2 with django-tasks 0.12+, `@task(metadata={...})` declares a
+  default for every enqueue. Django 6.0 doesn't forward that keyword;
+  `using(metadata=...)` works on all three.
+
+### Changed
+
+- `Worker.run_once()` and `django_ox.testing.run_tasks()` refuse to run a
+  task while the worker's database connection is out of autocommit, with no
+  atomic block open. That's the state after
+  `transaction.set_autocommit(False)`, or with `"AUTOCOMMIT": False` for
+  that database in `DATABASES`. `Worker.run_once()` and `Worker.execute()`
+  are `Worker` internals under the stability policy in `docs/stability.md`.
+  `run_tasks()` is public, so refusing that mode there is a breaking change
+  to a public surface. It comes in a minor release because in that mode the
+  claim itself is the caller's uncommitted write. When that transaction ends
+  under the attempt, the caller's data is lost without an error, and the
+  task can run twice.
+
+  An `atomic()` block opened in that state is refused too. Django opens it
+  as a savepoint, not as a transaction of its own. On SQLite, when nothing
+  was written before it, its exit commits what it wrote, past the caller's
+  later rollback. On PostgreSQL and MySQL it commits nothing. When the
+  worker's database has `"AUTOCOMMIT": False`, a `TestCase` opens its blocks
+  that way, so it is refused as well. `run_once()` and `run_tasks()` raise
+  `TransactionManagementError` before claiming anything, and leave the
+  caller's transaction as it was. `run_tasks()` checks again before every
+  claim. `Worker.execute()` called from application code refuses such a
+  connection too, without running the task. Only the worker's database is
+  checked. The attempts `ox_worker` runs on its own threads are never
+  checked: no caller's transaction is open there. Leave any such block,
+  commit or roll back, then turn autocommit back on. Where
+  `"AUTOCOMMIT": False` is the cause, as for a `TestCase`, change that
+  setting instead. To share a transaction with the call, wrap it in
+  `transaction.atomic()` with autocommit on. On another database a manual
+  transaction isn't refused; a timeout can still lose its writes, so wrap
+  the call in `transaction.atomic(using=...)`.
+
+  In that mode the claim was an uncommitted write that no atomic block
+  guarded. In 0.3.0 through 1.10.0 a task timeout ended the caller's
+  transaction. In 1.5.0 through 1.10.0, on PostgreSQL, so did a task
+  statement that failed, unless its error was a `DataError` or an
+  `IntegrityError`. That held whether the task caught the error or not. From
+  0.2.0 through 1.10.0, so did a task that called `transaction.rollback()`
+  or `close_old_connections()`. The claim and every earlier write of the
+  caller's rolled back without an error, and the claim's lease epoch was
+  given back. If another worker claimed the task before the attempt's own
+  write, that write landed on the other worker's claim. A retry write
+  requeued a task that worker was still running, which a further claim could
+  then run at once. A final attempt's write recorded FAILED, and the other
+  worker's outcome was then refused, so a success could read as FAILED. A
+  success was recorded while the other worker still ran the task, and that
+  worker's own outcome was refused. Workflow nodes in the optional app were
+  affected the same way. `run_once()` inside a `transaction.atomic()` block
+  opened with autocommit on, a `TestCase` included, was not affected from
+  1.6.0 on.
+- `migrate django_ox 0007` is refused while a task is WAITING before it
+  unapplies anything, and `--fake` no longer gets past the refusal. The
+  same holds for a squashed migration that replaces `0008_waiting`. A
+  database without the task table isn't asked, since no task there can be
+  WAITING. A release from before `0008_waiting` can't read a waiting task,
+  whatever the migration record says. Code that drives Django's
+  `MigrationExecutor` itself still meets the refusal at `0008_waiting`,
+  after `0009_metadata` is unapplied.
+- `django_ox.bulk.enqueue_many()` of a task typed as `PolicyTask` is typed
+  as returning a list of `OxTaskResult`. A `list[TaskResult]` annotation of
+  that result is now a type error. Annotate it as a `Sequence` of
+  `TaskResult` instead.
+
+### Fixed
+
+- The deadline for opening a worker's private PostgreSQL connections now
+  applies on psycopg 3.3.10. In 1.4.0 to 1.10.0 with psycopg 3.3.10, the
+  deadline was skipped and `connect_timeout` bounded each attempt instead.
+  On a private connection, that timeout is the connect budget rounded up
+  to whole seconds, at least 2. It applies to each host and each address
+  in turn. Against a port that accepts and never answers, a 1.0 s
+  deadline across three hosts took 6.0 s. The default 5 s budget took
+  10.0 s for a host name with two addresses. With one address it was
+  unchanged at 5.0 s. With Django's PostgreSQL pool, this affected lease
+  renewal and the timeout watchdog. From 1.7.0 it also affected the
+  stop-time recovery look on PostgreSQL, pooled or not. psycopg 3.3.9 and
+  earlier were not affected.
+
 ## [1.10.0] - 2026-11-24
 
 **Upgrading:** No database migration is required.
@@ -2536,6 +2754,7 @@ Initial release.
   the public API surface, the pre-1.0 SemVer rule, the deprecation
   window, and the supported Python and Django matrix.
 
+[Unreleased]: https://github.com/oxpull/django-ox/compare/v1.10.0...HEAD
 [1.10.0]: https://github.com/oxpull/django-ox/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/oxpull/django-ox/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/oxpull/django-ox/compare/v1.8.0...v1.9.0

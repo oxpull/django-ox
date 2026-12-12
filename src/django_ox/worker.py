@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import ctypes
+import dataclasses
 import functools
 import inspect
 import json
@@ -36,6 +37,7 @@ from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import (
+    DEFAULT_DB_ALIAS,
     DatabaseError,
     Error,
     IntegrityError,
@@ -49,15 +51,18 @@ from django.db import (
 from django.db.backends.signals import connection_created
 from django.db.models import (
     BooleanField,
+    CharField,
     DateTimeField,
     ExpressionWrapper,
     F,
+    Func,
     JSONField,
     Q,
     QuerySet,
 )
 from django.db.models.expressions import Combinable, CombinedExpression
 from django.db.models.functions import Now
+from django.db.models.lookups import IsNull
 from django.utils import timezone
 from django.utils.crypto import get_random_string
 from django.utils.module_loading import import_string
@@ -65,7 +70,6 @@ from django.utils.module_loading import import_string
 from django_ox.compat import (
     DEFAULT_TASK_BACKEND_ALIAS,
     Task,
-    TaskContext,
     TaskResult,
     normalize_json,
     task_backends,
@@ -75,8 +79,17 @@ from django_ox.compat import (
 
 from ._stored_read import TickRead, earliest_tick, latest_ticks, newest_tick_pk
 from .backend import OxBackend
-from .exceptions import TaskAbandoned, TaskTimeout
+from .exceptions import TaskAbandoned, TaskLeaseLost, TaskTimeout
 from .heartbeat import HeartbeatFile
+from .metadata import (
+    CleanMetadata,
+    OxTaskContext,
+    OxTaskResult,
+    bind_context,
+    clean_metadata,
+    is_too_large,
+    stored_metadata,
+)
 from .models import OxScheduleTick, OxTask
 from .schedules import (
     STORED_KEY_PREFIX,
@@ -100,6 +113,11 @@ logger = logging.getLogger("django_ox")
 # Candidates fetched per claim pass on the optimistic (non SKIP LOCKED) path;
 # bounds retries when racing other workers for the head of the queue.
 CLAIM_BATCH_SIZE = 5
+
+# The annotation that names the metadata column in the compare-and-set
+# claim's candidate read without reading what it holds; _metadata_probe and
+# Worker._ready_queryset say why.
+METADATA_PROBE = "ox_metadata_probe"
 
 # The watchdog thread exits after this long with nothing to watch, and is
 # started again by the next attempt that has a timeout.
@@ -770,6 +788,14 @@ class _Watch:
     tracer: str | None = None
     fired: bool = False
     grace_at: float = 0.0
+    #: The attempt's own instance of the row, which its thread still holds.
+    #: The watchdog reads one thing from it, the metadata that thread has
+    #: stored since the watch was armed, and never writes to it.
+    live: OxTask | None = None
+    #: The attempt's metadata handle, for a takes_context task: whether it
+    #: has sent a save says whether the stuck-thread record reads the row's
+    #: metadata, Worker._read_stored_metadata. Read only.
+    metadata: "_AttemptMetadata | None" = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -895,6 +921,631 @@ class _AttemptPolicy:
     #: The connections that were inside an atomic block when the attempt
     #: started, which _discard_connections leaves to their caller.
     caller_transactions: tuple[_CallerTransaction, ...] = ()
+    #: The attempt's metadata, for a takes_context task; None otherwise, and
+    #: then nothing about metadata costs the attempt anything.
+    metadata: "_AttemptMetadata | None" = None
+
+
+def _out_of_autocommit(conn: Any) -> bool:
+    """A connection taken out of autocommit outside any atomic block."""
+    return (
+        conn.connection is not None and not conn.in_atomic_block and not conn.autocommit
+    )
+
+
+def _unguarded(conn: Any) -> str | None:
+    """
+    How `conn` holds a transaction that no atomic block opened in autocommit
+    guards: "manual", out of autocommit with no atomic block open; "atomic",
+    inside an atomic block Django opened while autocommit was off; None when
+    it holds no such transaction. Read from the wrapper's flags, so it never
+    connects.
+
+    Django opens an outermost atomic block over a connection already out of
+    autocommit as a block in name only. It marks it with commit_on_exit
+    False, which only the outermost block sets, and its exit commits
+    nothing. On SQLite the claim and the outcome then commit when the
+    block's first savepoint is released, if the transaction had written
+    nothing before it, and a rollback of the caller's cannot undo them. On
+    every database a close inside such a block, as close_old_connections()
+    makes, leaves the connection marked as inside an atomic block with no
+    connection under it: every later statement is refused, and so are
+    rollback() and set_autocommit(True). An atomic block opened in
+    autocommit, a TestCase's included, has commit_on_exit True.
+    """
+    if _out_of_autocommit(conn):
+        return "manual"
+    if conn.in_atomic_block and not conn.commit_on_exit:
+        return "atomic"
+    return None
+
+
+def _refuse_a_manual_transaction(db_alias: str, caller: str, *, claiming: bool) -> None:
+    """
+    Raise TransactionManagementError when the calling thread's connection to
+    the worker's database, `db_alias`, is out of autocommit with no atomic
+    block open, or inside an atomic block opened while autocommit was off,
+    _unguarded, before `caller` starts an attempt: run_once(), run_tasks()
+    or execute(). Read from Django's connection wrapper alone, so it never
+    connects and sends no statement.
+
+    In that mode the claim would be an uncommitted write that no atomic
+    block guards, and nothing stops the caller's transaction from ending
+    under the attempt: the task's own rollback() or close_old_connections(),
+    or the worker closing the thread's connections after a timeout or after
+    a statement PostgreSQL refused. Ended, it rolls the claim back and gives
+    its lease epoch back, so the next claim of the row is granted the same
+    pair, and the attempt's own writes land on that claim's row. Inside an
+    atomic block none of those ends lets a statement through: Django
+    refuses rollback() there and every statement after a close until the
+    block exits, and the worker leaves a caller's block alone. Outside a
+    transaction the claim commits at once. Those are the two modes an
+    attempt runs in. When `claiming`, a connection not open yet is refused
+    too while its AUTOCOMMIT setting is off, since the claim would open it
+    in that mode.
+
+    No other database is checked, as in 1.10.0. A connection to one is out
+    of autocommit for reasons that hold nothing of a caller's: a database
+    configured with AUTOCOMMIT off, which Django's test setup leaves open
+    and out of autocommit and a TestCase holds in an atomic block opened
+    that way, and what an earlier task left there. What 1.10.0 loses there
+    is lost still: a timeout closes this thread's connections that no
+    atomic block holds, so a caller's uncommitted writes on another database
+    out of autocommit roll back with them. An atomic block on that database
+    around the call keeps them.
+
+    It guards a caller's transaction, so the attempt the worker's own pool
+    dispatched, _execute_in_thread, is never checked. A pool thread has no
+    caller, and its connections hold what its tasks left there, which is
+    how 1.10.0 runs it.
+    """
+    conn = connections[db_alias]
+    how = _unguarded(conn)
+    if (
+        how is None
+        and claiming
+        and conn.connection is None
+        and not conn.in_atomic_block
+        and not conn.settings_dict["AUTOCOMMIT"]
+    ):
+        how = "manual"
+    if how is None:
+        return
+    using = "" if db_alias == DEFAULT_DB_ALIAS else f"using={db_alias!r}"
+    held, leave, in_a_test_case = (
+        ("is out of autocommit with no atomic block open", "Commit or roll back", "")
+        if how == "manual"
+        else (
+            "is in an atomic block opened with autocommit off",
+            "Leave the block, commit or roll back",
+            # A TestCase holds its blocks open, so the only way out there
+            # is the setting.
+            " In a TestCase, set AUTOCOMMIT to True for that database.",
+        )
+    )
+    raise transaction.TransactionManagementError(
+        f"{caller} cannot run a task while the connection to database "
+        f"{db_alias!r} {held}. {leave}, then turn autocommit back on with "
+        f"transaction.set_autocommit(True{', ' + using if using else ''})."
+        f"{in_a_test_case} To share a transaction with the call, wrap it in "
+        f"transaction.atomic({using}) with autocommit on."
+    )
+
+
+def _comparison_text(metadata: object) -> str | None:
+    """
+    The text metadata is compared by: compact JSON with sorted keys, which
+    is how clean_metadata() writes the text of a value it accepted, so the
+    two agree for every value that passed it. None for a value that has no
+    such text, which one read from the database never is; nothing then
+    compares equal to it, and every save is sent.
+
+    It compares and checks nothing. NaN and infinity are written, not
+    refused, so a stored value the rules would refuse still equals itself,
+    and this text is never sent anywhere.
+    """
+    try:
+        return json.dumps(
+            metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+class _AttemptMetadata:
+    """
+    One attempt's metadata: what joins the OxTaskContext its task was given
+    to the row, under the attempt's lease. Built by _run_attempt for a
+    takes_context task, kept on the attempt's _AttemptPolicy, and closed by
+    execute() when the attempt ends.
+
+    One writer. Only the attempt holding the lease writes the column after
+    enqueue, and every write is one UPDATE of that column alone, fenced
+    exactly as the outcome write is: the row's id, this attempt's lease
+    epoch, and a status in WRITABLE_STATUSES. The value is replaced whole,
+    so a second writer would lose updates without a word.
+
+    ``baseline`` is the text, _comparison_text, of what the row is known to
+    hold: the value the attempt started from, then each value this attempt
+    stored, which is also the row's value on ``db_task``. A value that is
+    still that one is never cleaned, sent, refused or reported; _unchanged
+    says why the comparison comes before the rules.
+    """
+
+    __slots__ = (
+        "alias",
+        "baseline",
+        "body_depth",
+        "claimed_in_callers_block",
+        "closed",
+        "context",
+        "db_task",
+        "fenced",
+        "reconnected",
+        "reported",
+        "saved_in_callers_transaction",
+        "sent",
+        "shared",
+        "thread",
+        "worker",
+    )
+
+    def __init__(
+        self, worker: "Worker", db_task: OxTask, task_result: "TaskResult[..., Any]"
+    ) -> None:
+        self.worker = worker
+        self.db_task = db_task
+        self.alias = worker._db_alias
+        self.thread = threading.get_ident()
+        conn = connections[self.alias]
+        # Inline, a claim made inside the caller's atomic block is the
+        # caller's uncommitted write until that block ends, which is after
+        # this attempt: no other connection can see this lease. If the caller
+        # then rolls back, the claim gives its epoch back and the next claim
+        # of the row is granted the same pair, so a save from another thread
+        # must never be sent: one that arrived late would pass the fence onto
+        # that attempt's row.
+        self.claimed_in_callers_block = bool(conn.in_atomic_block)
+        # The depth of atomic blocks the task body starts at, until
+        # body_started() records it as the body is entered.
+        self.body_depth = len(conn.atomic_blocks)
+        self.baseline = _comparison_text(
+            cast("OxTaskResult[..., Any]", task_result).metadata
+        )
+        self.closed = False
+        self.fenced = False
+        self.reported = False
+        # Set by the first save from a thread other than the attempt's;
+        # _store_elsewhere says what it ends.
+        self.shared = False
+        # The error the save at the end of the attempt lost its connection
+        # with, once it has landed on another; the outcome write reports it.
+        self.reconnected: str | None = None
+        # Set by a save that landed inside the caller's transaction, which a
+        # savepoint of the task's own can undo unseen; _undone says why.
+        self.saved_in_callers_transaction = False
+        # Set before this attempt sends its first save, from any thread. Until
+        # then the row holds what the attempt was claimed with, and the
+        # stuck-thread record has nothing to read; _read_stored_metadata.
+        self.sent = False
+        # Bound last. Binding registers this handle where another attempt's
+        # bind can find it, and that bind drops every handle that reads as
+        # ended, which a handle without its flags yet does: this attempt's
+        # refresh() would then replace the dict the task is changing.
+        self.context: OxTaskContext[Any, Any] = bind_context(task_result, self)
+
+    def body_started(self) -> None:
+        """
+        Record the depth of atomic blocks the body starts at. Anything deeper
+        on the worker's database, later, is a transaction the task opened.
+        """
+        self.body_depth = len(connections[self.alias].atomic_blocks)
+
+    def close(self) -> None:
+        self.closed = True
+
+    def mark(self) -> tuple[Any, str | None]:
+        """
+        What the row is known to hold now, for rolled_back() to put back:
+        taken where a savepoint is opened that this attempt's saves will run
+        inside.
+        """
+        return self.db_task.__dict__.get("metadata"), self.baseline
+
+    def rolled_back(self, mark: tuple[Any, str | None]) -> None:
+        """
+        A savepoint this attempt's saves ran inside was rolled back, and the
+        saves with it: the row is back at what `mark` recorded when that
+        savepoint was opened.
+
+        run_tasks() gives the body a savepoint in its caller's transaction
+        and rolls it back when a database error leaves that transaction
+        unable to go on. A save made inside it moves this record on, and the
+        rollback undoes the save but not the record. Left so, the save at the
+        end of the attempt, which runs after the rollback, would take the row
+        to hold a value it no longer holds and send nothing, and the result
+        run_tasks() returns would carry that value too. Put back, the record
+        is the row again, and that save stores what the task left, as a
+        worker in autocommit keeps it.
+        """
+        self.db_task.metadata, self.baseline = mark
+
+    # -- an explicit save: OxTaskContext.save_metadata() ---------------------
+
+    def prepare(self, metadata: object) -> CleanMetadata | None:
+        if self.closed:
+            raise self._ended()
+        if self.fenced:
+            raise self._lease_lost()
+        if self._unchanged(metadata):
+            return None
+        cleaned = clean_metadata(metadata, max_bytes=self.worker._metadata_max_bytes)
+        if cleaned.text == self.baseline and not self.shared:
+            # Changed only in how it is spelled: a tuple for a list, say.
+            return None
+        return cleaned
+
+    def _unchanged(self, metadata: object) -> bool:
+        """
+        Whether `metadata` is what the row is known to hold, value for value
+        and type for type, decided before any rule is applied to it.
+
+        A value the attempt left as it found it is not the attempt's to
+        answer for. It may be over this worker's limit, having been stored
+        under a higher one, or break a rule, having been written around
+        django-ox. Cleaned first, it would be refused on every explicit save
+        and reported as unsaved at the end of every attempt, for a task that
+        never touched it; and every attempt of a task that takes context
+        would pay for two walks of a value it has not changed.
+
+        Compared as Python values first, which allocates nothing: a dict the
+        task grew past the limit is found changed here, and clean_metadata()
+        refuses it before anything copies it. Equal values can still differ
+        in what would be stored, True for 1, so the text decides.
+        """
+        if self.shared or self.baseline is None or not isinstance(metadata, dict):
+            return False
+        held = self.db_task.__dict__.get("metadata")
+        known = held if isinstance(held, dict) else {}
+        try:
+            if metadata != known:
+                return False
+        except Exception:
+            # A value's own __eq__ is the task's code.
+            return False
+        return not known or _comparison_text(metadata) == self.baseline
+
+    def write(self, cleaned: CleanMetadata) -> None:
+        conn = connections[self.alias]
+        here = threading.get_ident() == self.thread
+        if not here and self.claimed_in_callers_block:
+            # Refused before the UPDATE rather than after it matched nothing.
+            # The caller's transaction holds the row: on MySQL the statement
+            # would wait for that transaction to end, and on SQLite for its
+            # write lock; on PostgreSQL it would match nothing at once, which
+            # reads as a lost lease. And one that arrived after the caller
+            # rolled back could match the next claim of the row.
+            raise RuntimeError(
+                f"save_metadata() was called from a thread other than the one "
+                f"running task {self.db_task.task_path} (id {self.db_task.pk}). "
+                "It is a thread the task started, or asgiref's shared thread, "
+                "which asave_metadata() writes on from an event loop of the "
+                "task's own. The attempt was claimed inside its caller's "
+                f"transaction on database {self.alias!r}, which no other "
+                "thread's connection can see until it commits. Save from the "
+                "task's own thread, outside any event loop it started."
+            )
+        # A thread the task started has no caller's transaction: any block
+        # open on it is the task's own. So is a connection out of autocommit
+        # with no block: no inline attempt starts on one, and before each
+        # attempt the pool closes one, unless the database's AUTOCOMMIT
+        # setting is off.
+        depth = self.body_depth if here else 0
+        if len(conn.atomic_blocks) > depth or _out_of_autocommit(conn):
+            raise RuntimeError(
+                "save_metadata() was called inside a transaction the task "
+                f"opened on database {self.alias!r}. The save would stay "
+                "invisible until that transaction commits. It would also hold "
+                "a lock on the task's row, and lease renewal for every task "
+                "this worker runs would wait on it. Save outside the "
+                "transaction.atomic() block."
+            )
+        if self.closed:
+            # The attempt's last save has begun, flush(): a save that gets
+            # here after that is refused and never sent.
+            raise self._ended()
+        self.sent = True
+        landed = self._store(cleaned) if here else self._store_elsewhere(conn, cleaned)
+        if not landed:
+            if self.closed:
+                # Past the check above before the attempt's last save began,
+                # and matched nothing after it: the outcome was written in
+                # between and moved the row out of the statuses the fence
+                # allows. Had the lease been lost instead, the last save and
+                # the outcome write meet the same fence, and the outcome
+                # write says so.
+                raise self._ended()
+            self.fenced = True
+            if not self.reported:
+                self.reported = True
+                db_task = self.db_task
+                logger.warning(
+                    "Task id=%s path=%s lost its lease on attempt %d/%d; "
+                    "save_metadata() stored nothing and raised TaskLeaseLost, "
+                    "and this attempt's outcome will not be recorded",
+                    db_task.id,
+                    db_task.task_path,
+                    db_task.attempts,
+                    db_task.max_attempts,
+                    extra=self.worker._log_extra("task_metadata_lease_lost", db_task),
+                )
+            raise self._lease_lost()
+
+    def _ended(self) -> RuntimeError:
+        return RuntimeError(
+            "save_metadata() was called after the attempt its context "
+            f"belongs to ended (task {self.db_task.task_path}, id "
+            f"{self.db_task.pk}). A context can save only while its own "
+            "attempt runs, and the attempt's last save is the one the worker "
+            "makes before it writes the outcome."
+        )
+
+    def _lease_lost(self) -> TaskLeaseLost:
+        return TaskLeaseLost(
+            f"Attempt {self.db_task.attempts} of task {self.db_task.task_path} "
+            f"(id {self.db_task.pk}) no longer holds its lease, so its metadata "
+            "was not saved, and its outcome will not be recorded either."
+        )
+
+    def _store_elsewhere(self, conn: Any, cleaned: CleanMetadata) -> bool:
+        """
+        _store() from a thread the task started, on `conn`, that thread's
+        own connection to the worker's database.
+
+        The record of what the row holds is not trusted again in this
+        attempt. Each thread saves on a connection of its own, so the order
+        the UPDATEs land in and the order the threads record them can
+        differ: a newer value can land first and be recorded last, and the
+        record then names a value the row no longer holds. A save that
+        matches it sends nothing, the one at the end of the attempt
+        included, and a finished task would keep an older value than its
+        dict. From the first such save on, every save is sent. The one at
+        the end of the attempt, made after the body has returned, comes
+        after every save that had returned by then, so a task that joins its
+        threads before it returns leaves its own dict as the last word;
+        flush() says what is enforced for one it does not join.
+
+        A connection the save opens here is closed before it returns. The
+        worker closes its pool threads' connections between tasks and has
+        no hold on this thread, and the thread did not open the connection
+        and has no reason to know of it. Left open, it would stay open after
+        the thread exits, and Django's PostgreSQL pool would never get it
+        back: a few such threads can empty the pool, and the worker can then
+        record no outcome at all. A connection the thread had open already
+        is its own, and is left as it was.
+        """
+        self.shared = True
+        opened = conn.connection is None
+        try:
+            return self._store(cleaned)
+        finally:
+            if opened and not conn.in_atomic_block:
+                with suppress(Error):
+                    conn.close()
+
+    def _store(self, cleaned: CleanMetadata) -> bool:
+        """
+        The fenced UPDATE, and on success the in-memory record of it. Inside
+        an atomic block, which here is always the caller's, it runs in a
+        savepoint, so a statement the database refuses leaves the caller's
+        transaction usable. Without one, PostgreSQL aborts that transaction,
+        and the outcome write after it is refused.
+        """
+        inside = bool(connections[self.alias].in_atomic_block)
+        if inside:
+            with transaction.atomic(using=self.alias):
+                landed = self.worker._save_metadata(self.db_task, cleaned)
+        else:
+            landed = self.worker._save_metadata(self.db_task, cleaned)
+        if landed:
+            # Replaced, never changed in place: the watchdog's copy of this
+            # instance shares the old dict.
+            self.db_task.metadata = None if cleaned.empty else cleaned.value
+            self.baseline = cleaned.text
+            if inside:
+                self.saved_in_callers_transaction = True
+        return landed
+
+    # -- the save at the end of the attempt ----------------------------------
+
+    def flush(self) -> None:
+        """
+        Store what the task left in ``context.metadata``, just before the
+        outcome is written, and never in a way that can change the outcome.
+
+        A value that does not pass clean_metadata(), or a write that fails,
+        is logged as task_metadata_unsaved and the outcome is written as the
+        body earned it. A fenced write logs nothing here: the outcome write
+        that follows is fenced too, and logs task_lease_lost.
+
+        The write goes once more, on another connection, when the first try
+        finds this thread's connection to the worker's database lost. The
+        session ended while the task was not using it, the case the outcome
+        write has its own second try for, and this statement comes before
+        that one, so it is the first to find out. Without a second try here,
+        the metadata the task left would be lost while the outcome, one
+        statement later, reconnects and lands. The second try is the same
+        UPDATE under the same fence, so one whose first try had committed
+        before its reply was lost stores the same value again, and one whose
+        row was taken in the meantime matches nothing. There is no third
+        try, and none at all for a connection that still answers, for one
+        inside the caller's transaction, or for one that could not be had.
+
+        A second try that lands is reported once the outcome has landed
+        too, as task_outcome_reconnected: Worker._report_metadata_reconnected.
+
+        This is the attempt's last save, and the handle is ended as it
+        begins. A save the context is asked for from then on, from a thread
+        the task left running or by a task_finished receiver, raises the
+        RuntimeError of a save after the attempt ended and sends nothing,
+        and so does one that was asked for earlier but reaches write()'s
+        check only now. What is not held back is a save already past that
+        check, its UPDATE on its way from a thread the task did not join: it
+        can still land after this one, until the outcome write moves the
+        row out of the statuses the fence allows. A task that joins its
+        threads before it returns has no such save.
+        """
+        if self.closed:
+            return
+        self.closed = True
+        if not self.fenced:
+            self._flush()
+
+    def _flush(self) -> None:
+        metadata = self.context.metadata
+        undone: bool | None = None
+        if self._unchanged(metadata):
+            undone = self._undone()
+            if not undone:
+                return
+        try:
+            cleaned = clean_metadata(
+                metadata, max_bytes=self.worker._metadata_max_bytes
+            )
+        except Exception as exc:
+            reason = "too_large" if is_too_large(exc) else "invalid"
+            self._unsaved(reason, str(exc), None)
+            return
+        if cleaned.text == self.baseline and not self.shared:
+            if undone is None:
+                undone = self._undone()
+            if not undone:
+                return
+        lost: BaseException | None = None
+        self.sent = True
+        try:
+            landed = self._store(cleaned)
+        except Exception as exc:
+            if not self._lost_its_connection(exc):
+                self._unsaved("write_failed", _named(exc), exc)
+                return
+            lost = exc
+        if lost is not None:
+            _close_lost_connection(connections[self.alias])
+            try:
+                landed = self._store(cleaned)
+            except Exception as exc:
+                self._unsaved(
+                    "write_failed",
+                    f"{_named(lost)}, and on a new connection {_named(exc)}",
+                    exc,
+                )
+                return
+            if landed:
+                self.reconnected = _named(lost)
+        if not landed:
+            self.fenced = True
+
+    def _undone(self) -> bool:
+        """
+        Whether the row no longer holds what this attempt last stored, for an
+        attempt that stored metadata inside its caller's transaction. The
+        record of what the row holds is otherwise trusted, and this costs
+        nothing.
+
+        There, the task's own savepoint, transaction.savepoint() (Django
+        6.1's savepoint_create()) and savepoint_rollback(), can take a save
+        with it, and nothing tells the attempt: Django keeps no record of a
+        savepoint those calls open. The record then names a value the row
+        does not hold, and this save would send nothing. In autocommit
+        savepoint() does nothing, so a worker keeps the save. One read of the
+        column says which it is. A read that fails answers yes, and the save
+        that follows meets whatever failed it.
+        """
+        if not self.saved_in_callers_transaction:
+            return False
+        try:
+            held = (
+                OxTask.objects.using(self.alias)
+                .filter(pk=self.db_task.pk)
+                .values_list("metadata", flat=True)
+                .first()
+            )
+        except Exception:
+            return True
+        return _comparison_text(stored_metadata(held)) != self.baseline
+
+    def _lost_its_connection(self, exc: BaseException) -> bool:
+        """
+        Whether the save at the end of the attempt raised because this
+        thread's connection to the worker's database was lost, and is the
+        worker's to replace: _outcome_connection_lost, the test the outcome
+        write's own second try rests on, for a connection that was open.
+        One that could not be had at all, a connect the server refused or a
+        pool with none to give, is not retried here: the outcome write
+        waits for those, and this save must not hold it up.
+        """
+        if not isinstance(exc, InterfaceError | OperationalError):
+            return False
+        if connections[self.alias].connection is None:
+            return False
+        return self.worker._outcome_connection_lost()
+
+    def _unsaved(self, reason: str, why: str, exc: BaseException | None) -> None:
+        db_task = self.db_task
+        # A write that raised may still have landed, when the connection went
+        # between the commit and its reply; and the outcome write that comes
+        # next can itself be refused. The line says neither more than it
+        # knows.
+        message = (
+            "Task id=%s path=%s attempt %d/%d left metadata whose save failed "
+            "(%s), so the row may or may not hold it; the outcome is written "
+            "next, as the task earned it"
+            if reason == "write_failed"
+            else "Task id=%s path=%s attempt %d/%d left metadata that was not "
+            "saved (%s); the outcome is written next, as the task earned it"
+        )
+        logger.error(
+            message,
+            db_task.id,
+            db_task.task_path,
+            db_task.attempts,
+            db_task.max_attempts,
+            why,
+            exc_info=exc,
+            extra=self.worker._log_extra(
+                "task_metadata_unsaved", db_task, reason=reason
+            ),
+        )
+        # A failed write can leave the connection unusable, and what runs
+        # next on it is the task's backoff, when it has one, and the outcome
+        # write.
+        self.worker._discard_unusable_connections()
+
+
+def _named(exc: BaseException) -> str:
+    """An exception as its class and one line of a log message."""
+    return f"{type(exc).__qualname__}: {_reason(exc)}"
+
+
+def _metadata_probe(conn: Any) -> Func | IsNull:
+    """
+    The expression the compare-and-set claim names the metadata column with,
+    in its candidate read, without reading what the column holds:
+    Worker._ready_queryset says why the column is named at all.
+
+    On SQLite it is typeof(). SQLite answers "metadata" IS NULL in a select
+    list by loading the whole value, overflow pages and all, as a read of it
+    would; typeof() is answered from the record's header. Every claim reads
+    up to CLAIM_BATCH_SIZE candidates, so IS NULL there would make each
+    claim read the metadata of the rows at the head of the queue, however
+    large, whether or not any task uses metadata. typeof() is SQLite's
+    alone; on any other database without SKIP LOCKED, the only others that
+    take this claim, the probe is IS NULL.
+    """
+    if conn.vendor == "sqlite":
+        return Func(F("metadata"), function="typeof", output_field=CharField())
+    return IsNull(F("metadata"), rhs=True)
 
 
 def _backoff_seconds(
@@ -1504,10 +2155,15 @@ def _connection_by_deadline() -> type[Any]:
     psycopg's Connection, opening by the calling thread's _connect_deadline,
     and waiting for each reply by its _reply_deadline when that is set.
 
-    psycopg's connect() waits on the generator _connect_gen returns, one per
-    attempt, on every version this package supports. This one does the
+    psycopg's connect() makes one attempt per host and address, and the
+    hook for an attempt moved in psycopg 3.3.10. Up to 3.3.9 connect()
+    waits on the generator _connect_gen returns; this class does the
     waiting itself, through _connect_by, and hands psycopg's own wait a
-    generator that has already finished. Every statement waits through the
+    generator that has already finished. From 3.3.10 connect() calls
+    _connect_attempt with a timeout for the attempt; this class leaves the
+    waiting to psycopg, with that timeout cut to what is left of the
+    deadline, and refuses an attempt once the deadline has passed. Each
+    version calls only its own hook. Every statement waits through the
     connection's wait(), which _reply_by takes over while a reply deadline
     is set.
     """
@@ -1516,11 +2172,30 @@ def _connection_by_deadline() -> type[Any]:
     class ConnectionByDeadline(psycopg.Connection[Any]):
         @classmethod
         def _connect_gen(cls, conninfo: str = "", **kwargs: Any) -> Any:
+            # psycopg 3.1 to 3.3.9. Reached through Any, because psycopg
+            # 3.3.10 no longer defines it and a type checker reading that
+            # release would refuse the call.
+            base: Any = super()
             conn = _connect_by(
-                _connect_deadline.at, super()._connect_gen(conninfo, **kwargs)
+                _connect_deadline.at, base._connect_gen(conninfo, **kwargs)
             )
             yield from ()
             return conn
+
+        @classmethod
+        def _connect_attempt(cls, conninfo: str, *, timeout: float) -> Any:
+            # psycopg 3.3.10 and later. psycopg's own wait runs the attempt
+            # and ends it at `timeout`, its bound from connect_timeout. Cut
+            # to what is left of the deadline, the attempt ends by whichever
+            # comes first.
+            from psycopg.errors import ConnectionTimeout
+
+            remaining = _connect_deadline.at - time.monotonic()
+            if remaining <= 0:
+                raise ConnectionTimeout("connection timeout expired")
+            base: Any = super()
+            bound = min(timeout, remaining) if timeout and timeout > 0 else remaining
+            return base._connect_attempt(conninfo, timeout=bound)
 
         def wait(self, gen: Any, *args: Any, **kwargs: Any) -> Any:
             deadline = getattr(_reply_deadline, "at", None)
@@ -1552,8 +2227,9 @@ class _Driver:
         owner = self._owner
         deadline = min(owner.deadline, time.monotonic() + owner.budget)
         if time.monotonic() >= deadline:
-            # Refused here, because _connect_by is reached only after psycopg
-            # has resolved the host names, and resolving one can block.
+            # Refused here, because the class's connect hooks are reached only
+            # after psycopg has resolved the host names, and resolving one can
+            # block.
             raise self._psycopg.errors.ConnectionTimeout("connection timeout expired")
         _connect_deadline.at = deadline
         return _connection_by_deadline().connect(*args, **kwargs)
@@ -2031,6 +2707,8 @@ class Worker:
         # that never runs checks, refuses an invalid MAX_ATTEMPTS here, the
         # way it refuses an invalid timeout, instead of enqueueing with it.
         _ = backend.max_attempts
+        # The same for METADATA_MAX_BYTES, which every save is held to.
+        self._metadata_max_bytes = backend.metadata_max_bytes
         # Empty means the backend accepts any queue name; the worker then
         # processes all queues rather than filtering.
         self.queues: list[str] = list(queues) if queues else sorted(backend.queues)
@@ -2294,6 +2972,8 @@ class Worker:
         self._claim_filter_notice = False
         self._backstop_only_lock = Lock()
         # The running attempt's policy, per pool thread; see _AttemptPolicy.
+        # On the watchdog's thread, the metadata handle of the stuck attempt
+        # it is recording; see _handle_stuck.
         self._attempt_local = threading.local()
         # Said at startup when the options configure a timeout, and otherwise
         # by the first attempt that arms one, which is how a worker whose
@@ -2490,6 +3170,15 @@ class Worker:
         # for up to a millisecond. Skew in run_after
         # only makes a retry early or late; mixing the two clocks across a
         # comparison would be worse than either clock consistently.
+        #
+        # Where the claim is compare-and-set, its candidates name the metadata
+        # column without reading it, since that claim reads them with the
+        # column deferred. A table that migration 0009 has not reached then
+        # refuses the read, so the claim fails before it writes anything.
+        # Deferred and not named, the claim would commit its UPDATE and only
+        # then fail to read the row back, leaving it RUNNING with an attempt
+        # charged and nothing to run it. The locking read reads the whole row,
+        # which names the column already.
         queryset = (
             OxTask.objects.using(self._db_alias)
             .filter(status=OxTask.Status.READY)
@@ -2500,6 +3189,9 @@ class Worker:
         extra = self.claim_filter_q()
         if extra is not None:
             queryset = queryset.filter(extra)
+        conn = connections[self._db_alias]
+        if not conn.features.has_select_for_update_skip_locked:
+            queryset = queryset.annotate(**{METADATA_PROBE: _metadata_probe(conn)})
         return queryset.order_by("-priority", "enqueued_at")
 
     def _claim_fields(self, candidate: OxTask) -> dict[str, Any]:
@@ -2594,8 +3286,9 @@ class Worker:
                 )
                 if candidate is None:
                     return None
+                written = self._claim_fields(candidate)
                 OxTask.objects.using(self._db_alias).filter(pk=candidate.pk).update(
-                    **self._claim_fields(candidate)
+                    **written
                 )
                 # The claim wrote database-side timestamps, which cannot be
                 # mirrored onto the instance from here; re-read the row so
@@ -2609,7 +3302,11 @@ class Worker:
                 # it stood before the claim, runs the task holding a lease
                 # the row no longer has, and its own finish write is fenced
                 # out. This branch is every claim on MySQL and MariaDB.
-                candidate.refresh_from_db(using=self._db_alias)
+                #
+                # Only the columns the claim wrote are read back. The locking
+                # read loaded the rest, under the row lock this transaction
+                # still holds, metadata among them, which is read once.
+                candidate.refresh_from_db(using=self._db_alias, fields=list(written))
                 return candidate
         # Optimistic compare-and-set. attempts and lease_epoch double as
         # version counters: if another worker claimed (and possibly
@@ -2617,7 +3314,10 @@ class Worker:
         # moved and the literal bookkeeping values below cannot stomp its
         # writes.
         read_any = False
-        for candidate in self._ready_queryset()[:CLAIM_BATCH_SIZE]:
+        # Read without metadata. A candidate here is only compared and
+        # counted, and up to CLAIM_BATCH_SIZE are read to claim one: the row
+        # an attempt runs with is the one _reload_claimed reads back, whole.
+        for candidate in self._ready_queryset().defer("metadata")[:CLAIM_BATCH_SIZE]:
             read_any = True
             granted_epoch = candidate.lease_epoch + 1
             claimed = (
@@ -3657,13 +4357,17 @@ class Worker:
         seen = _Seen(self._db_alias)
         seen.watch()
         try:
-            return self._write_outcome(
+            landed = self._write_outcome(
                 db_task, status=status, duration_ms=duration_ms, **fields
             )
         except (InterfaceError, OperationalError) as exc:
             if not self._outcome_connection_lost():
                 raise
             lost = f"{type(exc).__qualname__}: {_reason(exc)}"
+        else:
+            if landed:
+                self._report_metadata_reconnected(db_task, status, duration_ms)
+            return landed
         finally:
             seen.unwatch()
         conn = connections[self._db_alias]
@@ -3744,6 +4448,48 @@ class Worker:
             )
         return landed
 
+    def _report_metadata_reconnected(
+        self, db_task: OxTask, status: OxTask.Status, duration_ms: int
+    ) -> None:
+        """
+        Say, once the outcome has landed, that this attempt's connection was
+        lost and that what the attempt left was recorded on a new one, when
+        the save of its metadata was the statement that found out.
+
+        With no metadata to save, the outcome write is the first statement
+        after the body, and its own second try reports the loss as
+        task_outcome_reconnected. For a task that left metadata to save,
+        that save comes first, finds the connection gone and goes once more,
+        _AttemptMetadata.flush, and the outcome write then meets a
+        connection that works and has nothing to report. It is the same
+        loss and the same recovery, so it is the same event, said here: the
+        outcome had not been written, and was written on the new connection.
+        """
+        policy = self._attempt_policy(db_task)
+        handle = None if policy is None else policy.metadata
+        if handle is None or handle.reconnected is None:
+            return
+        lost, handle.reconnected = handle.reconnected, None
+        logger.warning(
+            "Task id=%s path=%s lost its connection to database %r saving the "
+            "metadata attempt %d/%d left (%s); saved it and wrote the %s "
+            "outcome on a new connection",
+            db_task.id,
+            db_task.task_path,
+            self._db_alias,
+            db_task.attempts,
+            db_task.max_attempts,
+            lost,
+            status,
+            extra=self._log_extra(
+                "task_outcome_reconnected",
+                db_task,
+                duration_ms=duration_ms,
+                outcome=str(status),
+                already_written=False,
+            ),
+        )
+
     def _log_outcome_unrecorded(
         self,
         db_task: OxTask,
@@ -3787,8 +4533,10 @@ class Worker:
         Inside an atomic block it belongs to whoever opened the block, an
         inline run_once() in a caller's transaction, or an override of
         _write_outcome that wraps it in one, and closing it would end their
-        transaction; the error is theirs. A connection a caller took out of
-        autocommit is theirs for the same reason. Otherwise it is gone when
+        transaction; the error is theirs. A connection the task itself took
+        out of autocommit is left alone for the same reason, the transaction
+        being the task's: no attempt starts on one a caller took out of
+        autocommit, _refuse_a_manual_transaction. Otherwise it is gone when
         there is none open, because the connect itself failed or the driver
         dropped it, or when is_usable() fails: one probe, only here.
 
@@ -3832,6 +4580,14 @@ class Worker:
     def execute(self, db_task: OxTask, *, inline: bool = False) -> None:
         """
         Run a claimed (RUNNING, locked) task to a terminal or retry state.
+
+        A thread whose connection is out of autocommit with no atomic block
+        open, or inside an atomic block opened with autocommit off, is
+        refused before the attempt starts, with TransactionManagementError
+        and without running the task: _refuse_a_manual_transaction. Only
+        the connection to the worker's database is checked. The attempt this
+        worker's own pool dispatched is not refused: a pool thread holds no
+        caller's transaction.
 
         `inline` says this is running on the caller's own thread rather than
         on the pool, which decides what happens to an exception that was
@@ -3884,6 +4640,13 @@ class Worker:
             recorded = self._run_attempt(db_task, inline=inline)
         finally:
             _executing.reset(executing)
+            # A context kept past its attempt must not save. An inline claim
+            # rolled back with its caller's transaction gives its epoch back,
+            # and the next claim of the row is granted the same pair, which
+            # the fence alone would let it write over.
+            ended: _AttemptPolicy | None = getattr(self._attempt_local, "policy", None)
+            if ended is not None and ended.metadata is not None:
+                ended.metadata.close()
             self._attempt_local.policy = outer
             with self._in_flight_lock:
                 self._in_flight.discard(held)
@@ -3982,6 +4745,14 @@ class Worker:
 
         started = time.monotonic()
         attempt = (db_task.pk, db_task.lease_epoch)
+        # Before anything of the attempt is set up: raised here, execute()
+        # leaves the pair unsettled, as for any attempt that recorded nothing.
+        # Not for the attempt this worker's pool dispatched, which has no
+        # caller; any other, run_once()'s, run_tasks()' or the application's
+        # own execute(), even one made inside a task on a pool thread, is
+        # checked.
+        if getattr(self._attempt_local, "dispatched", None) != attempt:
+            _refuse_a_manual_transaction(self._db_alias, "execute()", claiming=False)
         # Before the task can open a block of its own: what is inside one
         # now is the caller's, and a timeout leaves it to them.
         callers = _caller_transactions()
@@ -4002,6 +4773,14 @@ class Worker:
                 caller_transactions=callers,
             )
             task_result = task_result_from_db(db_task, task=task)
+            handle: _AttemptMetadata | None = None
+            if task.takes_context:
+                # Only a task that is given a context can reach its metadata,
+                # so only its attempt pays for any of this.
+                handle = _AttemptMetadata(self, db_task, task_result)
+                self._attempt_local.policy = dataclasses.replace(
+                    self._attempt_local.policy, metadata=handle
+                )
             # send_robust: these are an observability surface, and a
             # receiver's exception is not the task's fault. task_started fires
             # before the function is reached, so a receiver that raises must
@@ -4022,13 +4801,15 @@ class Worker:
             # A with statement adds no frame, so the seam leaves the stored
             # traceback as it was; see _task_body.
             with self._task_body(db_task):
+                if handle is not None:
+                    handle.body_started()
                 if timeout is None:
                     # No timeout for this attempt: the call is the one the
                     # worker made directly, frame for frame, so the
                     # stored traceback of an ordinary failure is unchanged.
                     if task.takes_context:
                         raw_return_value = task.call(
-                            TaskContext(task_result=task_result),
+                            self._task_context(db_task, task_result),
                             *db_task.args,
                             **db_task.kwargs,
                         )
@@ -4084,6 +4865,7 @@ class Worker:
             # died unnoticed is found by the write itself, which then goes
             # once more on another; _write_outcome_reconnecting says when.
             self._discard_unusable_connections()
+            self._flush_metadata(db_task)
             if not self._write_outcome_reconnecting(
                 db_task,
                 status=OxTask.Status.SUCCESSFUL,
@@ -4119,6 +4901,69 @@ class Worker:
                 task_result=task_result_from_db(db_task, task=task),
             )
             return True
+
+    def _task_context(
+        self, db_task: OxTask, task_result: "TaskResult[..., Any]"
+    ) -> OxTaskContext[Any, Any]:
+        """
+        The context a takes_context task is called with: the attempt's own,
+        one object for the whole attempt whichever call site reaches the
+        task. A call for a result this attempt did not build gets a context
+        that can read metadata and cannot save it.
+        """
+        policy = self._attempt_policy(db_task)
+        handle = None if policy is None else policy.metadata
+        if handle is not None and handle.context.task_result is task_result:
+            return handle.context
+        return OxTaskContext(task_result=task_result)
+
+    def _flush_metadata(self, db_task: OxTask) -> None:
+        """The end-of-attempt save, for this thread's attempt on `db_task`."""
+        policy = self._attempt_policy(db_task)
+        if policy is not None and policy.metadata is not None:
+            policy.metadata.flush()
+
+    def _metadata_mark(self, db_task: OxTask) -> tuple[Any, str | None] | None:
+        """
+        What the row is known to hold as metadata, for a _task_body that
+        opens a savepoint on the worker's database around this thread's
+        attempt on `db_task`; None when the attempt has no metadata to save.
+        """
+        policy = self._attempt_policy(db_task)
+        if policy is None or policy.metadata is None:
+            return None
+        return policy.metadata.mark()
+
+    def _metadata_rolled_back(
+        self, db_task: OxTask, mark: tuple[Any, str | None] | None
+    ) -> None:
+        """
+        The savepoint `mark` was taken at has been rolled back, and with it
+        every save this thread's attempt on `db_task` made since.
+        """
+        policy = self._attempt_policy(db_task)
+        if mark is not None and policy is not None and policy.metadata is not None:
+            policy.metadata.rolled_back(mark)
+
+    def _save_metadata(self, db_task: OxTask, cleaned: CleanMetadata) -> bool:
+        """
+        Write `cleaned` as the row's metadata while this attempt holds the
+        lease: one UPDATE of that column alone, under the outcome write's own
+        fence, and True when it landed.
+
+        It sets nothing else. A save is not a renewal and touches no indexed
+        column, and it does not go through _write_outcome, so nothing that
+        hooks the outcome sees it. Empty metadata is stored as NULL.
+        """
+        return bool(
+            OxTask.objects.using(self._db_alias)
+            .filter(
+                pk=db_task.pk,
+                lease_epoch=db_task.lease_epoch,
+                status__in=WRITABLE_STATUSES,
+            )
+            .update(metadata=None if cleaned.empty else cleaned.value)
+        )
 
     def _task_body(self, db_task: OxTask) -> AbstractContextManager[None]:
         """
@@ -4178,7 +5023,7 @@ class Worker:
         def invoke() -> Any:
             if task.takes_context:
                 return task.call(
-                    TaskContext(task_result=task_result),
+                    self._task_context(db_task, task_result),
                     *db_task.args,
                     **db_task.kwargs,
                 )
@@ -4245,13 +5090,15 @@ class Worker:
         registers the attempt, for the grace backstop only.
         """
 
+        # Taken here, on the attempt's thread: run() is on the event loop's,
+        # where this thread's attempt record cannot be read.
+        context = (
+            self._task_context(db_task, task_result) if task.takes_context else None
+        )
+
         async def run() -> Any:
-            if task.takes_context:
-                awaitable = task.func(
-                    TaskContext(task_result=task_result),
-                    *db_task.args,
-                    **db_task.kwargs,
-                )
+            if context is not None:
+                awaitable = task.func(context, *db_task.args, **db_task.kwargs)
             else:
                 awaitable = task.func(*db_task.args, **db_task.kwargs)
             coroutine = cast("Coroutine[Any, Any, Any]", awaitable)
@@ -4328,17 +5175,20 @@ class Worker:
         A connection that was already inside an atomic block when the
         attempt started is not the attempt's to drop. It carries its
         caller's transaction: run_once() inside their atomic(), or inside a
-        TestCase. Resetting and closing it rolled that transaction back and
-        left the connection in autocommit, so the caller's rows were gone
-        and every write after it committed for real. It stays open, with
-        its flags as they are, and is only put back at the caller's depth,
-        _restore_caller_transaction; the outcome write then lands inside
-        the caller's transaction. Which connections those are is recorded
-        as the attempt starts rather than read here. On a worker's own
-        thread no connection is inside a block when an attempt starts, and
-        one found inside a block now is there because the delivery cut
-        through the task's own atomic() entry or exit, the case the reset
-        above exists for.
+        TestCase. Resetting and closing it would roll that transaction back,
+        the claim and the caller's own rows with it, and leave the
+        connection in autocommit, where every write after it commits for
+        real. The rolled back claim gives its lease epoch back, so the next
+        claim of the row is granted the same pair, and this attempt's
+        failure write and its metadata save would land on that claim's row.
+        It stays open, with its flags as they are, and is only put back at
+        the caller's depth, _restore_caller_transaction; the outcome write
+        then lands inside the caller's transaction. Which connections those
+        are is recorded as the attempt starts rather than read here. On a
+        worker's own thread no connection is inside a block when an attempt
+        starts, and one found inside a block now is there because the
+        delivery cut through the task's own atomic() entry or exit, the case
+        the reset above exists for.
         """
         policy: _AttemptPolicy | None = getattr(self._attempt_local, "policy", None)
         callers = () if policy is None else policy.caller_transactions
@@ -4482,6 +5332,7 @@ class Worker:
         elif injectable and _inject_async_exc is None:
             self._note_injection_unavailable()
         now = time.monotonic()
+        policy = self._attempt_policy(db_task)
         watch = _Watch(
             ident=ident,
             # The watchdog writes the stuck record onto its own copy, so the
@@ -4495,6 +5346,8 @@ class Worker:
             deadline_at=timezone.now() + timedelta(seconds=timeout),
             injectable=injectable and tracer is None,
             tracer=tracer,
+            live=db_task,
+            metadata=None if policy is None else policy.metadata,
         )
         with self._watch_lock:
             self._watches[ident] = watch
@@ -4695,6 +5548,15 @@ class Worker:
         its own connection.
         """
         db_task = watch.db_task
+        live = watch.live
+        if live is not None and "metadata" in live.__dict__:
+            # The copy was taken when the timeout was armed, before the body
+            # ran, and a save replaces the value on the attempt's own
+            # instance, never on this copy. This is the last value its thread
+            # recorded as stored, which a final record of an attempt that
+            # sent a save replaces with what the row holds once its write has
+            # landed, _read_stored_metadata. It stays where that read fails.
+            db_task.metadata = live.__dict__["metadata"]
         duration_ms = _elapsed_ms(watch.started)
         with self._in_flight_lock:
             self._in_flight.discard(watch.attempt)
@@ -4759,6 +5621,10 @@ class Worker:
             f"reports is refused by the lease.",
             timeout=watch.timeout,
         )
+        # Held for this record on the watchdog's thread, where nothing else
+        # of the attempt can be read: _handle_failure takes no attempt, and
+        # _read_stored_metadata asks this handle whether to read.
+        self._attempt_local.stuck_metadata = watch.metadata
         try:
             self._handle_failure(db_task, exc, duration_ms, release=True)
         except Exception:
@@ -4780,6 +5646,8 @@ class Worker:
                 exc_info=True,
                 extra=self._log_extra("task_stuck_unrecorded", db_task),
             )
+        finally:
+            self._attempt_local.stuck_metadata = None
         # Whether the write landed and whether the thread is stuck are
         # different questions. A lost write can mean the thread's own
         # outcome landed first, so it did come back; it can equally mean a
@@ -4890,6 +5758,11 @@ class Worker:
             # may still be using its own, which is not the watchdog's to
             # close.
             self._discard_unusable_connections()
+            # Before the backoff is asked, so its result and the next
+            # attempt both start from what was stored. Never on the
+            # stuck-thread record: that thread may still be changing the
+            # dict.
+            self._flush_metadata(db_task)
         # The attempt's own record goes once more on another connection
         # when the write finds this thread's connection gone; the stuck-thread
         # record is the watchdog's, on its own connection, and keeps the
@@ -4951,6 +5824,8 @@ class Worker:
             ):
                 return False
             task_result: TaskResult[..., Any] | None = None
+            if release:
+                self._read_stored_metadata(db_task)
             if policy is None:
                 # No attempt on this thread: the stuck-thread handover, or a
                 # caller recording a failure directly. Nothing says whether
@@ -5039,6 +5914,40 @@ class Worker:
                 ),
             )
         return True
+
+    def _read_stored_metadata(self, db_task: OxTask) -> None:
+        """
+        Put on the stuck-thread record, `db_task`, the metadata the row holds
+        once that record's write has landed: the write moved the lease
+        epoch, so no save of the attempt can land after it, and the value
+        read is the last one the attempt stored.
+
+        The attempt's own instance, which _handle_stuck copies from first,
+        can lag the row: a save still waiting on its statement when the
+        watchdog read the instance lands before the record's write, and the
+        instance learns of it only when the statement returns. A read that
+        fails leaves the value _handle_stuck copied.
+
+        Only an attempt that sent a save reads, and only on the stuck-thread
+        path. Asked after the record's write has landed, the answer cannot
+        miss a save that landed before it: the attempt says it has sent one
+        before the statement leaves. An attempt that sent none, a task
+        without context or one that never saved, left the row as it was
+        claimed, which is the copy's value, and sends the statements 1.10.0
+        sent.
+        """
+        handle: _AttemptMetadata | None = getattr(
+            self._attempt_local, "stuck_metadata", None
+        )
+        if handle is None or not handle.sent:
+            return
+        with suppress(Error):
+            for held in (
+                OxTask.objects.using(self._db_alias)
+                .filter(pk=db_task.pk)
+                .values_list("metadata", flat=True)
+            ):
+                db_task.metadata = held
 
     def _attempt_policy(self, db_task: OxTask) -> _AttemptPolicy | None:
         """The policy this thread's attempt on `db_task` resolved, if any."""
@@ -6298,10 +7207,16 @@ class Worker:
         run()'s, which would otherwise wait on that lock on MySQL and renew
         none of the rows it is there for. _renewable.
 
-        A connection taken out of autocommit without an atomic block still
-        gets renewal. The task can commit and make its lease visible while it
-        runs. An atomic block on a different database does not disable renewal.
+        A connection to the worker's database out of autocommit with no
+        atomic block open, or inside an atomic block opened with autocommit
+        off, is refused before anything is claimed: TransactionManagementError,
+        the caller's transaction left as it was. Commit or roll back and turn
+        autocommit back on; wrap the call in transaction.atomic() with
+        autocommit on to share a transaction. _refuse_a_manual_transaction
+        says why, and why no other database is checked. An atomic block on a
+        different database does not disable renewal.
         """
+        _refuse_a_manual_transaction(self._db_alias, "run_once()", claiming=True)
         in_callers_atomic_block = connections[self._db_alias].in_atomic_block
         db_task = self._claim_inline()
         if db_task is None:
@@ -6403,6 +7318,11 @@ class Worker:
         # or a cancellation to reach, so logging it is all there is to do.
         try:
             close_old_connections()
+            # The attempt this pool dispatches is not refused for a
+            # connection out of autocommit, _run_attempt: a pool thread holds
+            # no caller's transaction, and what a task left on its
+            # connections is the task's own, as in 1.10.0.
+            self._attempt_local.dispatched = (db_task.pk, db_task.lease_epoch)
             self.execute(db_task)
         except BaseException:
             logger.exception(
@@ -6411,6 +7331,7 @@ class Worker:
                 extra=self._log_extra("worker_error", db_task),
             )
         finally:
+            self._attempt_local.dispatched = None
             try:
                 close_old_connections()
             except BaseException:

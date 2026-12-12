@@ -77,6 +77,33 @@ Of `db_worker`'s worker-specific options, `--backend`, `--interval`,
 Do not use `--queues '*'` to select all queues. `*` is treated as a literal
 queue name. Omit `--queues` to run every configured queue.
 
+### Task metadata from django-tasks 0.11
+
+django-tasks 0.11 had task metadata, and 0.12 removed it. django-ox keeps
+the names that code used, as provisional
+[task metadata](configuration.md#task-metadata):
+
+| django-tasks 0.11 | django-ox |
+| --- | --- |
+| `context.metadata` | The same name, in any task declared with `takes_context=True`. |
+| `context.save_metadata()`, `context.asave_metadata()` | The same names. A save raises `TaskLeaseLost` after a lost lease, and `RuntimeError` when it would write inside a transaction the task opened. |
+| `result.metadata` | The same name. `refresh()` reads it again. |
+| Saved when the task finishes, whether it succeeded or failed | The same. A value that can't be stored is logged as `task_metadata_unsaved`, and the outcome stands. |
+| `backend.save_metadata(result_id, metadata)` | Not provided. Only the running attempt saves. To set metadata before a task runs, use `task.using(metadata={...})`. |
+| Keys starting `_django_tasks` are reserved | Keys starting `_ox` are reserved. |
+
+Check these before you switch:
+
+- Values are held to stricter rules. Keys are strings at every depth,
+  floats are finite, integers run from `-2**63` to `2**64 - 1`, and NUL
+  characters are refused. A value nests at most 32 deep and takes at most
+  65536 bytes by default.
+- A save can raise. Let `TaskLeaseLost` propagate, and move saves out of
+  your own `transaction.atomic()` blocks. In an `async def` task, await
+  `asave_metadata()`.
+- Metadata the old backend stored stays in its table, as its tasks do.
+  [Switching over](#switching-over) covers the drain.
+
 ## From Celery
 
 Celery needs a broker and its own workers. django-ox uses the database you
@@ -306,9 +333,9 @@ idempotent. Confirm it before you start.
 
 ## Migrating away
 
-Tasks without django-ox policy declarations use the standard `django.tasks`
-API. Moving them to another backend is a settings change and a drain, run
-in the same order as above with the roles reversed.
+Tasks without django-ox policy declarations or task metadata use the
+standard `django.tasks` API. Moving them to another backend is a settings
+change and a drain, run in the same order as above with the roles reversed.
 
 Tasks that declare `max_attempts`, `backoff` or `timeout` need a policy
 migration too. A backend whose task class does not accept those fields
@@ -317,6 +344,14 @@ before switching. Same-named fields on another backend are not a
 compatibility guarantee. In the other direction, django-ox reads policy
 only from `PolicyTask`; other Task classes inherit its backend defaults
 when rebound with `.using(backend=...)`.
+
+Tasks that use task metadata need the same care. The framework's own task
+class, context and result have no metadata. There, `@task(metadata=...)`
+raises `TypeError` at import, and so does `using(metadata=...)` when it's
+called. A task that reads `context.metadata` fails with `AttributeError`,
+as does code that reads `result.metadata`. Remove or translate those uses
+before switching. Metadata under the same names on another backend is not
+a compatibility guarantee.
 
 Transactional enqueue also needs deciding on the way in. Enqueueing inside
 `transaction.atomic()` on the database that holds `OxTask` ties the task to

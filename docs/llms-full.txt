@@ -10274,6 +10274,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The deadline for opening a worker's private PostgreSQL connections now
+  applies on psycopg 3.3.10. In 1.4.0 to 1.10.0 with psycopg 3.3.10, the
+  deadline was skipped and `connect_timeout` bounded each attempt instead.
+  On a private connection, that timeout is the connect budget rounded up
+  to whole seconds, at least 2. It applies to each host and each address
+  in turn. Against a port that accepts and never answers, a 1.0 s
+  deadline across three hosts took 6.0 s. The default 5 s budget took
+  10.0 s for a host name with two addresses. With one address it was
+  unchanged at 5.0 s. With Django's PostgreSQL pool, this affected lease
+  renewal and the timeout watchdog. From 1.7.0 it also affected the
+  stop-time recovery look on PostgreSQL, pooled or not. psycopg 3.3.9 and
+  earlier were not affected.
+
 ## [1.10.0] - 2026-11-24
 
 **Upgrading:** No database migration is required.

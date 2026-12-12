@@ -1,6 +1,6 @@
-# Django tasks in your database
+# Background tasks for Django, with only a worker to run
 
-Stop running Redis to send an email. django-ox runs Django tasks in your existing database. A worker process executes them; if it dies, unfinished tasks return to the queue.
+django-ox is a database-backed task queue for Django's Tasks framework: a backend and a worker. Your database holds the queue and workers dispatch the schedules, so there's no Redis and no scheduler process to run. When a worker dies, another worker picks up its tasks.
 
 Enqueue inside `transaction.atomic()` on the same database as your models, and the task commits or rolls back with your data. Failures retry with exponential backoff. Inspect attempts and tracebacks in Django admin, or edit a recurring schedule without deploying a scheduler.
 

@@ -5,9 +5,9 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/django-ox)](https://pypi.org/project/django-ox/)
 [![License](https://img.shields.io/pypi/l/django-ox)](https://github.com/oxpull/django-ox/blob/main/LICENSE)
 
-# Django tasks in your database
+# Background tasks for Django, with only a worker to run
 
-Stop running Redis to send an email. django-ox runs Django's Tasks framework in your existing database. When a worker dies, another worker picks up its tasks. You run one process: the worker.
+django-ox is a database-backed task queue for Django's Tasks framework: a backend and a worker. Your database holds the queue and workers dispatch the schedules, so there's no Redis and no scheduler process to run. When a worker dies, another worker picks up its tasks.
 
 Supports Django 5.2 LTS through the `django-tasks` backport, and Django 6.0 / 6.1 through core `django.tasks`. Requires Python 3.12+. The optional `oxpull` app provides task-coordination features and requires Django 6.0+.
 

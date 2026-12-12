@@ -1,5 +1,5 @@
 site_name: django-ox
-site_description: Database-backed worker backend for Django's Tasks framework.
+site_description: "Database-backed task queue for Django's Tasks framework: backend and worker with retries and recovery when workers die."
 site_url: https://oxpull.com/django-ox/
 repo_url: https://github.com/oxpull/django-ox
 

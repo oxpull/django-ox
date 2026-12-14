@@ -69,17 +69,17 @@ dev = [
     # for every later test in the process. Upstream tracks it as
     # pytest-dev/pytest#15099, open with no fix yet, so a test that patches
     # such an attribute patches the wrapped object, never the proxy.
-    "pytest>=8.0,<9.3",
-    "pytest-django>=4.9",
-    "pytest-cov>=6.0",
-    "ruff>=0.14",
-    "mypy>=1.16",
-    "django-stubs>=6.0",
-    "psycopg[binary,pool]>=3.2",
+    "pytest>=9.2.0,<9.3",
+    "pytest-django>=4.14.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+    "mypy>=2.4.1",
+    "django-stubs>=6.1.3",
+    "psycopg[binary,pool]>=3.3.9",
     # The pool extra above takes any psycopg_pool. A worker on Django's
     # PostgreSQL pool discards the pool's idle connections with
     # ConnectionPool.drain(), which psycopg_pool has from 3.3.
-    "psycopg-pool>=3.3",
+    "psycopg-pool>=3.3.3",
     "prometheus-client",
     # The oracle for ox_import_beat_schedules, which reads beat's crontabs
     # with its own implementation of Celery's grammar. The tests import it

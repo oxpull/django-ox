@@ -84,7 +84,7 @@ dev = [
     # The oracle for ox_import_beat_schedules, which reads beat's crontabs
     # with its own implementation of Celery's grammar. The tests import it
     # plainly, so a run without it fails rather than skips.
-    "celery>=5.6",
+    "celery>=5.7.0",
     # The ox_import_beat_schedules tests point TZPATH at a temporary
     # directory and rely on zoneinfo's fallback to the tzdata package for
     # every other zone, UTC included. kombu, through celery, installed
